@@ -1,0 +1,50 @@
+tagline: "Run Google Antigravity (agy) as a Buzz agent on this computer, using Gemini and other models"
+description: |
+  Create a Buzz agent with **Antigravity** as its harness and mention it in any
+  channel or thread like Claude Code or Codex. Each agent runs its own local
+  `agy acp` process (Antigravity CLI 1.5.1+, Buzz 1.0.22+).
+
+  - **Shared sign-in:** Sign in once per computer in **Settings** → **Agent
+    setup** → **Antigravity** (or click **Sign in…** over **Create**). Defaults
+    to **Gemini API key** (read from your login shell, never stored by Buzz),
+    with **Gemini Enterprise** (GCP project and location, browser sign-in with
+    in-place **Sign in again**) and **Agent Platform** (Vertex AI with
+    Application Default Credentials). Consumer Google account sign-in is omitted.
+  - **Built-in install:** If `agy` is missing or outdated, **Install
+    Antigravity** fetches Google's latest release for your machine, checks its
+    SHA-512 checksum, and installs to `~/.local/bin` (no `curl | bash`).
+  - **Buzz-native sessions & environment:** Loads models (naturally sorted and
+    grouped by family), thinking levels, and modes from `agy` at runtime; keeps
+    one continuing session per thread or channel across restarts; supports
+    Buzz's device-wide and per-agent **Environment variables**, mid-turn
+    steering, missing-folder turn fallback, shared process-limit cooperation,
+    **Stop**, **Compact** (`/compact`), usage reporting, image attachments, `!`
+    folder chips, and `/` skill chips. Background work can wake the
+    conversation. Detailed turn failures require `sqlite3` 3.37 or later.
+  - **Buzz plugin hooks:** Bridges Buzz plugin hooks (`UserPromptSubmit`,
+    `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Stop`, `SubagentStop`)
+    and pinned `<plugin-instructions>` into `agy` sessions, denying tool calls
+    fail-closed if the local hook bridge is unavailable.
+  - Turn processes use `--dangerously-skip-permissions` so detached subagents
+    can finish unattended. **Stop** sends `session/cancel` to Antigravity. A
+    warm session can wake the conversation eight times in a row. A new turn from
+    a person resets the count. The **Activity** tab saves turns, thoughts, and
+    tool inputs and results locally for the latest 30 conversations. Antigravity
+    runs tools in its own process, so protected agents aren't supported.
+category: agents
+tags: [antigravity, google, coding-agents]
+demo:
+  video: demo/demo.mp4
+  poster: demo/poster.png
+setup:
+  - title: Install Antigravity CLI (agy 1.5.1+)
+    detail: "Open **Settings** → **Agent setup** and click **Install Antigravity**, or follow [Google's install guide](https://antigravity.google/docs/getting-started)."
+  - title: Get a Gemini API key
+    detail: "The default sign-in reads `GEMINI_API_KEY` from your login shell. [Generate a Gemini API key](https://ai.google.dev/gemini-api/docs/api-key), then export it in your shell profile."
+  - title: Sign in to Antigravity
+    detail: "Open **Settings** → **Agent setup** → **Antigravity**, choose **Gemini API key** (reads `GEMINI_API_KEY` from your login shell), **Gemini Enterprise**, or **Agent Platform (Vertex AI)**, and connect."
+  - title: Create an Antigravity agent
+    detail: "Choose **New agent**, pick **Antigravity** as the **Harness**, select a model and thinking level, and mention it in any conversation."
+links:
+  docs: https://github.com/block/buzz-antigravity#readme
+  support: https://github.com/block/buzz-antigravity/issues

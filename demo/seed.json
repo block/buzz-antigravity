@@ -1,0 +1,20 @@
+{
+  "community": { "name": "Lantern Studio" },
+  "people": [
+    { "handle": "mira", "name": "Mira Solano", "title": "Product engineer", "viewer": true },
+    { "handle": "rhea", "name": "Rhea Venn", "title": "Release engineer" },
+    { "handle": "clover", "name": "Clover", "title": "Antigravity coding agent", "agent": true }
+  ],
+  "channels": [
+    {
+      "slug": "lantern-dev",
+      "name": "lantern-dev",
+      "about": "Building and shipping Lantern",
+      "messages": [
+        { "from": "rhea", "text": "The Lantern preview is on staging. Can we check the launch checklist before tomorrow’s walkthrough?", "minutesAgo": 18 },
+        { "from": "mira", "text": "I’ll check the workspace and bring the staging receipt back here.", "minutesAgo": 14 },
+        { "from": "clover", "text": "The Lantern staging checklist is ready to review.", "minutesAgo": 9 }
+      ]
+    }
+  ]
+}
