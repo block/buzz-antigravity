@@ -132,28 +132,43 @@ export function readModelSettings(value: unknown, offered: Offered, context: Par
 }
 
 export const GEMINI_ENTERPRISE = "oauth-business", GOOGLE_ACCOUNT = "oauth-personal", GEMINI_API_KEY = "gemini-api-key", AGENT_PLATFORM = "agent-platform";
-export const SIGN_IN_METHODS = [GEMINI_ENTERPRISE, GEMINI_API_KEY, AGENT_PLATFORM] as const;
+export const SIGN_IN_METHODS = [GOOGLE_ACCOUNT, GEMINI_ENTERPRISE, GEMINI_API_KEY, AGENT_PLATFORM] as const;
 export const DEFAULT_AUTH: Auth = Object.freeze({ method: GEMINI_API_KEY, project: "", location: "" });
 export const signInLabel = (method: string) => copy.signIn.labels[method] ?? method;
 export const SIGN_IN_OPTIONS = SIGN_IN_METHODS.map(value => ({ value, label: signInLabel(value) }));
-export const usesBrowser = (method: string) => method === GEMINI_ENTERPRISE;
-export const usesCloudProject = (method: string) => usesBrowser(method) || method === AGENT_PLATFORM;
+export const usesBrowser = (method: string) => method === GOOGLE_ACCOUNT || method === GEMINI_ENTERPRISE;
+export const usesCloudProject = (method: string) => method === GEMINI_ENTERPRISE || method === AGENT_PLATFORM;
+export function normalizeAuth(auth: Auth) {
+  const cloud = usesCloudProject(auth.method);
+  return { method: auth.method, project: cloud ? auth.project.trim() : "", location: cloud ? auth.location.trim() : "" };
+}
 const authMethodIds = (hello?: Json) =>
   Array.isArray(hello?.authMethods) ? new Set(hello.authMethods.flatMap(entry => { const id = record(entry).id; return typeof id === "string" ? [id] : []; })) : undefined;
-export function acpAuthMethod(method: string, hello?: Json) {
-  if (method !== GEMINI_ENTERPRISE) return method;
+const supportsGoogleAccountVersion = (hello?: Json) => {
+  const ver = acpVersion(hello?.agentInfo?.version);
+  return !!ver && compareSemver(ver, GOOGLE_ACCOUNT_MIN_VERSION) >= 0;
+};
+export function resolveAcpAuthMethod(method: string, hello?: Json) {
   const ids = authMethodIds(hello);
-  return ids && !ids.has(GEMINI_ENTERPRISE) && ids.has(GOOGLE_ACCOUNT) ? GOOGLE_ACCOUNT : method;
-}
-export function missingEnterpriseAuthMethod(method: string, hello?: Json) {
-  if (method !== GEMINI_ENTERPRISE) return false;
-  const ids = authMethodIds(hello);
-  return !!ids && !ids.has(GEMINI_ENTERPRISE) && !ids.has(GOOGLE_ACCOUNT);
+  if (method === GOOGLE_ACCOUNT) {
+    if (!supportsGoogleAccountVersion(hello)) return { ok: false as const, error: copy.error.googleAuthOutdated };
+    return ids?.has(GOOGLE_ACCOUNT)
+      ? { ok: true as const, methodId: GOOGLE_ACCOUNT }
+      : { ok: false as const, error: copy.error.googleAuthUnsupported };
+  }
+  if (method === GEMINI_ENTERPRISE) {
+    if (ids?.has(GEMINI_ENTERPRISE)) return { ok: true as const, methodId: GEMINI_ENTERPRISE };
+    if (!ids?.has(GOOGLE_ACCOUNT) || !supportsGoogleAccountVersion(hello)) return { ok: false as const, error: copy.error.enterpriseAuthUnsupported };
+    return { ok: true as const, methodId: GOOGLE_ACCOUNT };
+  }
+  return { ok: true as const, methodId: method };
 }
 export function authIssue(auth: Auth) {
-  if (!auth.project || !auth.location) return usesCloudProject(auth.method) ? copy.signIn.issue[usesBrowser(auth.method) ? "enterprise" : "platform"] : undefined;
+  if (!usesCloudProject(auth.method)) return;
+  if (!auth.project || !auth.location) return copy.signIn.issue[auth.method === GEMINI_ENTERPRISE ? "enterprise" : "platform"];
 }
-export function profileSettings({ method, project, location }: Auth) {
+export function profileSettings(auth: Auth) {
+  const { method, project, location } = normalizeAuth(auth);
   return JSON.stringify({ auth: { type: method }, gcp: project || location ? { project: project || undefined, location: location || undefined } : undefined }) + "\n";
 }
 
@@ -183,6 +198,7 @@ export function agyEnv(auth: Auth, { path, caBundle, lcCtype }: Profile, apiKey?
 export type Semver = readonly [number, number, number];
 export const MINIMUM_VERSION: Semver = [1, 5, 1];
 export const POST_PROMPT_STREAM_VERSION: Semver = [1, 5, 10];
+export const GOOGLE_ACCOUNT_MIN_VERSION: Semver = [1, 5, 28];
 const version = (text: string, re: RegExp) => {
   const parts = text.match(re)?.slice(1).map(Number);
   return parts?.every(Number.isSafeInteger) ? parts as [number, number, number] : undefined;

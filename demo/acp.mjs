@@ -89,9 +89,17 @@ export function createPeer({ emit, callTool, fixture, receipts, openSession, ses
       const session = sessions.get(params.sessionId);
       switch (method) {
         case "initialize":
-          return ok(id, { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true }, sessionCapabilities: { resume: {}, close: {} }, ...(fixture.logout !== "unsupported" && { auth: { logout: {} } }), _meta: { antigravity: { systemPrompt: { append: true } } } } });
+          return ok(id, {
+            protocolVersion: 1,
+            agentInfo: { name: "Antigravity ACP Server", version: "1.5.28" },
+            authMethods: [{ id: "oauth-personal" }, { id: "oauth-business" }, { id: "gemini-api-key" }, { id: "agent-platform" }],
+            agentCapabilities: { mcpCapabilities: { http: true }, sessionCapabilities: { resume: {}, close: {} }, ...(fixture.logout !== "unsupported" && { auth: { logout: {} } }), _meta: { antigravity: { systemPrompt: { append: true } } } },
+          });
         case "authenticate":
           if (fixture.authenticate === "pending") return;
+          if (fixture.authenticate === "verification") {
+            return err(id, -32000, JSON.stringify({ error: { code: 403, status: "PERMISSION_DENIED", details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", domain: "cloudcode-pa.googleapis.com", reason: "VALIDATION_REQUIRED", metadata: { validation_url: "https://accounts.google.com/signin/continue?sarp=1&scc=1" } }] } }));
+          }
           if (fixture.authenticate === "rejected" || (params.methodId === "gemini-api-key" && !env?.GEMINI_API_KEY)) return err(id, -32602, "The credentials were rejected");
           signedIn = true; receipts.authenticated.push(params.methodId); return ok(id, {});
         case "logout":

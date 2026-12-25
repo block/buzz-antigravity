@@ -167,7 +167,7 @@ describe("Activity tab, Transcript, SettingsTab, Create & ProviderDialogBody", (
       render(React.createElement(h.type.provider.DialogBody, { onClose: () => {} }));
       expect(screen.getByRole("heading", { name: /Connection/i })).toBeTruthy();
       const sel = screen.getByRole("combobox", { name: /sign-in method|method/i }), opts = [...sel.querySelectorAll("option")].map((o) => o.textContent ?? "");
-      expect([opts.length, opts.some((t) => /personal/i.test(t))]).toEqual([3, false]);
+      expect(opts).toEqual(["Google account", "Gemini Enterprise", "Gemini API key", "Agent Platform (Vertex AI)"]);
       fireEvent.change(sel, { target: { value: "oauth-business" } }); fireEvent.click(screen.getByRole("button", { name: /Sign in/i })); await flush();
       expect(document.body.textContent).toMatch(/project/i);
       fireEvent.change(sel, { target: { value: "agent-platform" } }); fireEvent.click(screen.getByRole("button", { name: /Connect/i })); await flush();
@@ -261,19 +261,6 @@ describe("Activity tab, Transcript, SettingsTab, Create & ProviderDialogBody", (
       await act(async () => { await waitForDom(() => screen.queryByRole("button", { name: /^Refresh models$/i })); await flush(10); });
       expect(document.activeElement?.tagName).toBe("BUTTON");
 
-      await act(async () => { fireEvent.click(screen.getByRole("button", { name: /^Sign in again$/i })); });
-      expect([document.body.textContent?.includes("Running agents sharing it will stop"), document.activeElement?.textContent]).toEqual([true, "Sign in again"]);
-      authGate = gate<void>();
-      await act(async () => { fireEvent.click(screen.getByRole("button", { name: /^Sign in again$/i })); });
-      const other = document.createElement("input");
-      document.body.append(other);
-      other.focus();
-      await act(async () => { fireEvent.click(screen.getByRole("button", { name: /^Cancel$/i })); });
-      expect(document.activeElement).toBe(other);
-      other.remove();
-      authGate.resolve();
-      cleanup();
-
       const ready: boolean[] = [], CM = h.type.CreateModel;
       const v = render(React.createElement(CM, { config: { ...h.defaultConfig(), model: "retired-model" }, onChange: () => {}, onReadyChange: (r: boolean) => ready.push(r), disabled: false }));
       expect([ready.at(-1), screen.getByRole("alert").textContent]).toEqual([false, "This model isn't available. Choose another model to continue."]);
@@ -283,6 +270,22 @@ describe("Activity tab, Transcript, SettingsTab, Create & ProviderDialogBody", (
       expect(geminiOpts).toEqual(["Gemini 2.5 Pro", "Gemini 3 Pro", "Gemini 10"]);
       v.rerender(React.createElement(CM, { config: { ...h.defaultConfig(), model: "gemini-3-pro" }, onChange: () => {}, onReadyChange: (r: boolean) => ready.push(r), disabled: false }));
       expect([ready.at(-1), screen.queryByRole("alert")]).toEqual([true, null]);
+      v.unmount();
+
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: /^Sign in again$/i })); });
+      expect([document.body.textContent?.includes("Running agents sharing it will stop"), document.activeElement?.textContent]).toEqual([true, "Sign in again"]);
+      const authBefore = h.agy.frames.length;
+      authGate = gate<void>();
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: /^Sign in again$/i })); });
+      await h.agy.waitForFrame((f) => f.method === "authenticate" && h.agy.frames.indexOf(f) >= authBefore);
+      const other = document.createElement("input");
+      document.body.append(other);
+      other.focus();
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: /^Cancel$/i })); });
+      expect([document.activeElement === other, h.type.provider.snapshot().readiness]).toEqual([true, "attention"]);
+      other.remove();
+      authGate.resolve();
+      cleanup();
     });
   });
 

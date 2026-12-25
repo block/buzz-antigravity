@@ -1,6 +1,6 @@
 import type { PluginButtonProps, PluginSelectOption, PluginSelectProps } from "@buzz/author";
 import type * as R from "react";
-import { DEFAULT_CONFIG, GEMINI_API_KEY, SIGN_IN_OPTIONS, config, effortsFor, isRouteModel, isWorkspaceValid, modelFamily, signInLabel, sortModels, usesBrowser, usesCloudProject, type Config } from "./config";
+import { DEFAULT_CONFIG, GEMINI_API_KEY, SIGN_IN_OPTIONS, config, effortsFor, isRouteModel, isWorkspaceValid, modelFamily, normalizeAuth, signInLabel, sortModels, usesBrowser, usesCloudProject, type Config } from "./config";
 import { copy } from "./copy";
 import type { AccountView, AgentViewProps, Auth, Choice, NativeUi, Offered, ProviderSnapshot, ReadinessView, SaveButtonProps } from "./host";
 
@@ -153,11 +153,13 @@ export function agentViews(React: typeof R, { account, readiness, ui, SaveButton
     const unconfirm = () => setConfirm(undefined);
     if (!sameAuth(lastAuth, auth)) { setLastAuth(auth); setDraft(auth); unconfirm(); setValidated(false); }
     else if (confirm && (!hasVerified || busy)) unconfirm();
-    const next = { method: draft.method, project: draft.project.trim(), location: draft.location.trim() }, changed = !sameAuth(auth, next);
+    const next = normalizeAuth(draft), changed = !sameAuth(auth, next);
     const retry = phase === "failed" && !changed;
     const start = usesBrowser(draft.method) ? (retry ? action.retrySignIn : action.signIn) : (retry ? action.retryConnect : action.connect);
     const method = signedIn || !changed ? auth.method : draft.method;
-    const status = phase === "signed-in" ? st.signedIn(signInLabel(method)) : retry ? snap.error ?? l.failed
+    const verificationNotice = hasVerified && !changed ? snap.verification : undefined;
+    const status = phase === "signed-in" ? st.signedIn(signInLabel(method))
+      : retry ? (snap.errorUrl ? frag(h("a", link(snap.errorUrl), l.failure.verificationLabel), l.failure.verificationSuffix) : snap.error ?? l.failed)
       : phase === "signed-out" || phase === "failed" ? st.signedOut(signInLabel(method), usesBrowser(method))
       : phase === "signing-out" ? st.signingOut : st[phase];
     const edit = (patch: Partial<Auth>) => { setDraft(p => ({ ...p, ...patch })); unconfirm(); if (patch.method !== undefined && patch.method !== draft.method) setValidated(false); };
@@ -175,6 +177,10 @@ export function agentViews(React: typeof R, { account, readiness, ui, SaveButton
         }))),
       draft.method === GEMINI_API_KEY && (!signedIn || changed) && note(frag(l.keyGuide.prompt, " ", h("a", link(l.keyGuide.url), l.keyGuide.link))),
       note(snap.hint ?? status, retry),
+      verificationNotice && note(
+        verificationNotice.url ? frag(h("a", link(verificationNotice.url), l.failure.verificationLabel), l.failure.verificationSuffix) : l.failure.verification,
+        true,
+      ),
       h("div", { ref: actionsRef, tabIndex: -1, className: "agy-section", ...focus.handlers },
         actions(
           (phase === "signed-out" || phase === "failed") && !confirm && button(start, { onClick: run(requestConnect), variant: "prominent" }),

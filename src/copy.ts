@@ -16,18 +16,16 @@ function thirdPartyUsageLimit(reset?: string, now = Date.now()) {
   const time = formatResetTime(reset, now);
   return "Third-party model quota reached. Try again " + (time ? "after " + time : "later") + ", or switch to a Gemini model in the agent's Settings.";
 }
-function verificationMessage(url?: string) {
-  const label = "Verify your Google account";
-  const safe = url?.replace(/[()<>]/g, char => "%" + char.charCodeAt(0).toString(16).toUpperCase());
-  return (safe ? "[" + label + "](" + safe + ")" : label) + ", then try again.";
-}
 function settingsLink(message: string, link: string): string {
   if (!link) return message;
   const destination = "[Antigravity settings](" + link + ")";
   const signInLinked = "[Sign in to Antigravity](" + link + ") in Settings to continue.";
   switch (message) {
     case copy.error.signInRequired: return signInLinked;
+    case copy.error.accountVerification: return message.replace("Antigravity settings", destination);
     case copy.error.credentialsRejected:
+    case copy.error.googleAuthOutdated:
+    case copy.error.googleAuthUnsupported:
     case copy.error.enterpriseAuthUnsupported:
     case copy.error.licenseDenied:
     case copy.error.authFailed: return message.replace("Antigravity settings.", destination + ".");
@@ -136,13 +134,14 @@ export const copy = {
   signIn: {
     title: "Sign in",
     method: "Sign-in method",
-    description: "API keys and Agent Platform bill for usage.",
+    description: "Google account and Gemini Enterprise use your existing plan. API keys and Agent Platform bill for usage.",
     keyGuide: {
       prompt: "No key yet?",
       link: "Generate a Gemini API key",
       url: "https://ai.google.dev/gemini-api/docs/api-key",
     },
     labels: {
+      "oauth-personal": "Google account",
       "oauth-business": "Gemini Enterprise",
       "gemini-api-key": "Gemini API key",
       "agent-platform": "Agent Platform (Vertex AI)",
@@ -198,6 +197,9 @@ export const copy = {
       enterpriseLocation: "Gemini Enterprise requires a multi-region GCP location (global, us, or eu). Update GCP location and sign in again.",
       enterpriseLicense: "No Gemini Enterprise license was found for this account and GCP project. Check your project and license, then sign in again.",
       licenseDenied: "This Google account does not have a valid Antigravity license (#3501). Check your license or choose another sign-in method.",
+      verificationLabel: "Verify your Google account",
+      verificationSuffix: ", then try again.",
+      verification: "Verify your Google account, then try again.",
       credentialsRejected: "Antigravity rejected the configured credentials. Check the sign-in method, and the API key or GCP project it uses.",
       browser: "Google sign-in failed. Start sign-in again.",
       credentials: "Antigravity could not authenticate with the configured credentials.",
@@ -277,7 +279,7 @@ export const copy = {
     inlineMediaBudgetExceeded: "Antigravity hit its inline media limit for this session and can no longer continue it. Your next message starts a fresh session, which won't remember this one.",
     providerTurnFailed: "Antigravity stopped this turn because of an error.",
     emptyMcpEnum: (name: string) => 'An external MCP tool has an invalid empty enum on "' + name + '". Check or disable the offending server in ~/.gemini/config/mcp_config.json, then try again.',
-    accountVerification: verificationMessage,
+    accountVerification: "Verify your Google account in Antigravity settings, then try again.",
     maxTurnRequests: "The agent stopped because it reached its request limit for this turn.",
     maxTokens: "Antigravity reached the response length limit. Send a follow-up to continue.",
     noSpawn: "This Buzz version can't run the Antigravity installer. Install it yourself with Google's install guide.",
@@ -297,6 +299,8 @@ export const copy = {
       licenseDenied: "This Google account does not have a valid Antigravity license (#3501).",
     },
     credentialsRejected: "Antigravity rejected those credentials. Check your sign-in in Antigravity settings.",
+    googleAuthOutdated: "Google account sign-in requires Antigravity 1.5.28 or later. Update Antigravity, or choose another sign-in method in Antigravity settings.",
+    googleAuthUnsupported: "This Antigravity version doesn't advertise Google account sign-in. Update Antigravity, or choose another sign-in method in Antigravity settings.",
     enterpriseAuthUnsupported: "This Antigravity version doesn't advertise a compatible Gemini Enterprise sign-in method. Update this plugin or switch to a compatible agy version, or choose another sign-in method in Antigravity settings.",
     licenseDenied: "This Google account does not have a valid Antigravity license (#3501). Check your license or choose another sign-in method in Antigravity settings.",
     authFailed: "Antigravity couldn't sign in. Check your sign-in in Antigravity settings.",

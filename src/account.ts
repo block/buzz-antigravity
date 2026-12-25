@@ -1,6 +1,6 @@
-import { AcpError, AgyError, acpErrorText, createAcp, isDiskFullError, isMcpInitFailure, isNoBrowserError, isSignInRequired, ProcessExited, SetupTimeoutError, type Acp, type Spawn } from "./acp";
-import { AGENT_PLATFORM, acpAuthMethod, agyArgs, agyEnv, authIssue, DEFAULT_AUTH, GEMINI_API_KEY, helperProfileDir, missingEnterpriseAuthMethod, parseProfile,
-  profileSettings, SIGN_IN_METHODS, sortModels, STORAGE_KEYS as keys, usesBrowser, withSignal } from "./config";
+import { AcpError, AgyError, acpErrorText, createAcp, isDiskFullError, isMcpInitFailure, isNoBrowserError, isSignInRequired, ProcessExited, SetupTimeoutError, verificationChallenge, type Acp, type Spawn } from "./acp";
+import { AGENT_PLATFORM, agyArgs, agyEnv, authIssue, DEFAULT_AUTH, GEMINI_API_KEY, helperProfileDir, normalizeAuth, parseProfile,
+  profileSettings, resolveAcpAuthMethod, SIGN_IN_METHODS, sortModels, STORAGE_KEYS as keys, usesBrowser, withSignal } from "./config";
 import { copy } from "./copy";
 import type { AccountChange, AccountOperation, AccountSnapshot, Auth, Choice, Json, ModelChoice, Offered, Store } from "./host";
 import { classifyProcessExit, DataFolders, dataFolderPath, isDiskFullText, isLicenseDeniedText, ownedProbeFiles, profileRequest, providerFailureMessage, shouldReleaseFolder, upgradeDiskFull, withDataFolder, type HeldFolder, type LaunchPlan } from "./state";
@@ -11,9 +11,10 @@ type AccountHost = {
   shellKey?(): Promise<string | null>; initialized?(version: unknown): void;
 };
 type FlowKind = "sign-in" | "sign-out" | "refresh";
+type FlowPhase = "starting" | "initialized" | "logging-out" | "logout-failed" | "logged-out" | "authenticated";
 type Flow = {
   kind: FlowKind; stop: AbortController; signal: AbortSignal; auth: Auth;
-  phase: "starting" | "initialized" | "authenticated"; hint?: string; timer?: ReturnType<typeof setTimeout>;
+  phase: FlowPhase; startGeneration: number; verificationAtStart: number; retiredLogout: boolean; hint?: string; timer?: ReturnType<typeof setTimeout>;
 };
 export const SESSION_CLOSE_TIMEOUT_MS = 10000;
 const SHELL_KEY_TTL_MS = 5 * 60_000;
@@ -38,9 +39,18 @@ const sameOffered = (a: Offered, b: Offered) => {
 const localError = (e: unknown): e is AgyError => e instanceof AgyError && !(e instanceof AcpError || e instanceof ProcessExited);
 export const turnAdmission = ({ signedIn, operation }: { signedIn: boolean; operation: AccountOperation }) =>
   operation === "idle" ? signedIn ? "admit" : "signed-out" : "changing";
-const parseAuth = (value: Json | null | undefined): Auth | undefined => {
+function browserLogoutPlan(kind: FlowKind, method: string, hello?: Json) {
+  if (kind !== "sign-in" || !usesBrowser(method)) return { action: "none" as const };
+  return hello?.agentCapabilities?.auth?.logout
+    ? { action: "logout" as const }
+    : { action: "unsupported" as const, error: copy.signIn.logoutUnsupported };
+}
+function classifyLogoutError(wroteLogout: boolean, err: unknown) {
+  return wroteLogout && !(err instanceof AcpError) ? "uncertain" as const : "rejected" as const;
+}
+const parseAuth = (value: Json | null | undefined) => {
   const method = trim(value?.method);
-  if (SIGN_IN_METHODS.some(m => m === method)) return { method, project: trim(value?.project), location: trim(value?.location) };
+  if (SIGN_IN_METHODS.some(m => m === method)) return normalizeAuth({ method, project: trim(value?.project), location: trim(value?.location) });
 };
 const valid = (list: unknown): list is readonly ModelChoice[] =>
   Array.isArray(list) && list.every(item => typeof item?.id === "string" && typeof item.label === "string");
@@ -69,41 +79,52 @@ const acpErrors: readonly [RegExp, "subscription" | "notApproved" | "enterpriseL
   [/Gemini Enterprise licensing endpoints require a multi-region location/i, "enterpriseLocation"],
   [/no Gemini Enterprise license found/i, "enterpriseLicense"],
 ];
-function messageFor(error: unknown, { kind, auth }: Flow) {
-  const { failure, logoutUnsupported, signOutFailed, refreshSignIn, refreshFailed, timeout } = copy.signIn;
-  if (kind === "sign-out") return localError(error) && (error.message === logoutUnsupported || error.message === timeout.signOut) ? error.message : signOutFailed;
+const SIGN_OUT_PASSTHROUGH = new Set<string>([
+  copy.signIn.logoutUnsupported,
+  copy.signIn.timeout.signOut,
+  copy.error.googleAuthOutdated,
+  copy.error.googleAuthUnsupported,
+  copy.error.enterpriseAuthUnsupported,
+]);
+function failureFor(error: unknown, { kind, auth }: Pick<Flow, "kind" | "auth">) {
+  const { failure, signOutFailed, refreshSignIn, refreshFailed } = copy.signIn;
+  const fail = (message: string, url?: string, verification?: true) => ({ message, url, verification });
+  if (kind === "sign-out") return fail(localError(error) && SIGN_OUT_PASSTHROUGH.has(error.message) ? error.message : signOutFailed);
   const exitFailure = error instanceof ProcessExited ? classifyProcessExit(error.code, error.stderr) : undefined;
   const mcpInit = isMcpInitFailure(error);
   const acpText = error instanceof AcpError ? acpErrorText(error) : "";
   const licenseDenied = !exitFailure && !mcpInit && !!acpText && isLicenseDeniedText(acpText);
   const diskFull = !exitFailure && !mcpInit && !licenseDenied && (isDiskFullError(error) || !!acpText && isDiskFullText(acpText));
+  const verification = !exitFailure && !diskFull ? verificationChallenge(error) : undefined;
   if (kind === "refresh") {
-    return isSignInRequired(error) ? refreshSignIn
+    if (verification) return fail(failure.verification, verification.url, true);
+    return fail(isSignInRequired(error) ? refreshSignIn
       : mcpInit ? copy.error.mcpServerInitFailed
       : exitFailure ? exitFailure.message
       : licenseDenied ? failure.licenseDenied
       : diskFull ? copy.error.diskFull
-      : localError(error) ? error.message : refreshFailed;
+      : localError(error) ? error.message : refreshFailed);
   }
   const browser = usesBrowser(auth.method);
-  if (localError(error)) return error.message;
-  if (exitFailure) return exitFailure.message;
-  if (error instanceof ProcessExited) return failure.exited(error.code);
+  if (verification) return fail(failure.verification, verification.url, true);
+  if (localError(error)) return fail(error.message);
+  if (exitFailure) return fail(exitFailure.message);
+  if (error instanceof ProcessExited) return fail(failure.exited(error.code));
   if (error instanceof AcpError) {
-    if (mcpInit) return copy.error.mcpServerInitFailed;
-    if (licenseDenied) return failure.licenseDenied;
-    if (diskFull) return copy.error.diskFull;
+    if (mcpInit) return fail(copy.error.mcpServerInitFailed);
+    if (licenseDenied) return fail(failure.licenseDenied);
+    if (diskFull) return fail(copy.error.diskFull);
     const text = acpText;
     const matched = acpErrors.find(([re]) => re.test(text))?.[1];
-    if (matched) return failure[matched];
-    if (error.method === "session/new" && error.code === -32603) return failure.noSession;
-    if (browser && error.method === "authenticate" && isNoBrowserError(error)) return failure.noBrowser;
-    if (!browser && error.code === -32602) return failure.credentialsRejected;
+    if (matched) return fail(failure[matched]);
+    if (error.method === "session/new" && error.code === -32603) return fail(failure.noSession);
+    if (browser && error.method === "authenticate" && isNoBrowserError(error)) return fail(failure.noBrowser);
+    if (!browser && error.code === -32602) return fail(failure.credentialsRejected);
     const detail = error.code !== -32000 ? providerFailureMessage(text) : "";
     if (detail && !/^(?:internal error|unknown error|authentication failed)$/i.test(detail))
-      return `${browser ? failure.browser : failure.credentials} ${detail}`;
+      return fail(`${browser ? failure.browser : failure.credentials} ${detail}`);
   }
-  return browser ? failure.browser : failure.credentials;
+  return fail(browser ? failure.browser : failure.credentials);
 }
 
 function createAccount(host: AccountHost, store: Store, dataFolders = false) {
@@ -136,6 +157,7 @@ function createAccount(host: AccountHost, store: Store, dataFolders = false) {
   };
   type ShellKeyRead = { readonly promise: Promise<string | null>; readonly waiters: Set<symbol> };
   let flow: Flow | undefined, fsOp: Promise<void> = Promise.resolve(), keyRead: ShellKeyRead | undefined, disposed = false, changes = 0, change: AccountChange = "credentials";
+  let verificationSeq = 0, pendingVerification: { readonly seq: number; readonly url?: string } | undefined;
   let cachedShellKey: { value: string; expiresAt: number } | undefined, shellKeyEpoch = 0;
   let renewals = 0, handoffSeq = 0, ackedHandoffSeq = 0;
   const clearShellKeyCache = () => { cachedShellKey = undefined; shellKeyEpoch++; };
@@ -172,12 +194,32 @@ function createAccount(host: AccountHost, store: Store, dataFolders = false) {
 
   const commit = (update: Partial<AccountSnapshot>) => {
     if (disposed) return;
-    state = { ...state, ...update, verified, hint: flow?.hint };
+    const next: AccountSnapshot = { ...state, ...update, verified, hint: flow?.hint };
+    if (next.phase !== "failed") { next.error = undefined; next.errorUrl = undefined; }
+    else if ("error" in update && !("errorUrl" in update)) next.errorUrl = undefined;
+    next.verification = verified && (next.phase === "signed-in" || next.phase === "failed") && pendingVerification
+      ? (pendingVerification.url ? { url: pendingVerification.url } : {}) : undefined;
+    state = next;
     for (const fn of listeners) fn();
   };
   const bump = (kind: AccountChange) => { changes++; change = kind; };
-  const reset = () => { verified = false; efforts.clear(); for (const k of [keys.signedIn, keys.models, keys.efforts]) save(k); };
-  const stop = () => { const prev = flow; flow = undefined; prev?.stop.abort(); };
+  const retireAfterLogout = (active: Flow, forceCommit = false) => {
+    if (active.retiredLogout || !same(active.auth, state.auth)) return;
+    active.retiredLogout = true;
+    clearShellKeyCache();
+    pendingVerification = undefined;
+    verified = false;
+    save(keys.signedIn);
+    if (active.kind !== "sign-out" && changes === active.startGeneration) bump("credentials");
+    if (forceCommit) commit(state.phase === "signed-in" ? { phase: "signed-out" } : {});
+  };
+  const reset = () => { pendingVerification = undefined; verified = false; efforts.clear(); for (const k of [keys.signedIn, keys.models, keys.efforts]) save(k); };
+  const stop = (retireLogout = true) => {
+    const prev = flow;
+    flow = undefined;
+    if (retireLogout && prev?.phase === "logging-out") retireAfterLogout(prev, false);
+    prev?.stop.abort();
+  };
   const serialize = <T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> => {
     const prev = fsOp;
     let done!: () => void;
@@ -327,6 +369,24 @@ function createAccount(host: AccountHost, store: Store, dataFolders = false) {
       }
     }
   }
+  async function performLogout(active: Flow, client: Acp) {
+    const { signal } = active;
+    try {
+      await setupCall(client, "logout", {}, signal, () => {
+        if (signal.aborted || flow !== active) return signal.reason ?? new DOMException("Stopped", "AbortError");
+        active.phase = "logging-out";
+        return undefined;
+      });
+      active.phase = "logged-out";
+      retireAfterLogout(active, active.kind !== "sign-out");
+      signal.throwIfAborted();
+    } catch (err) {
+      const wrote = active.phase === "logging-out";
+      if (wrote) active.phase = "logout-failed";
+      if (classifyLogoutError(wrote, err) === "uncertain") retireAfterLogout(active, true);
+      throw err;
+    }
+  }
   async function fetchModels(active: Flow) {
     const cmd = host.setupFolder?.bind(host), folder = (await cmd?.("new\n").catch(() => null))?.replace(/\n$/, "");
     if (!cmd || !folder?.startsWith("/") || folder.includes("\n")) throw new AgyError(copy.error.setupFolderFailed);
@@ -340,8 +400,12 @@ function createAccount(host: AccountHost, store: Store, dataFolders = false) {
     const { signal, auth } = active;
     try {
       return await rpc(active, async (client, hello) => {
-        if (missingEnterpriseAuthMethod(auth.method, hello)) throw new AgyError(copy.error.enterpriseAuthUnsupported);
-        await client.call("authenticate", { methodId: acpAuthMethod(auth.method, hello) }, signal);
+        const resolved = resolveAcpAuthMethod(auth.method, hello);
+        if (!resolved.ok) throw new AgyError(resolved.error);
+        const logoutPlan = browserLogoutPlan(active.kind, auth.method, hello);
+        if (logoutPlan.action === "unsupported") throw new AgyError(logoutPlan.error);
+        if (logoutPlan.action === "logout") await performLogout(active, client);
+        await client.call("authenticate", { methodId: resolved.methodId }, signal);
         active.phase = "authenticated";
         hint(active);
         signal.throwIfAborted();
@@ -375,9 +439,10 @@ function createAccount(host: AccountHost, store: Store, dataFolders = false) {
       commit({ phase: "signing-out", error: undefined });
       if (prior.length) await withSignal(Promise.all(prior), signal);
       return serialize(() => rpc(active, async (client, hello) => {
+        const resolved = resolveAcpAuthMethod(auth.method, hello);
+        if (!resolved.ok) throw new AgyError(resolved.error);
         if (!hello.agentCapabilities?.auth?.logout) throw new AgyError(copy.signIn.logoutUnsupported);
-        await setupCall(client, "logout", {}, signal);
-        signal.throwIfAborted();
+        await performLogout(active, client);
         reset();
         if (flow === active) { active.hint = undefined; flow = undefined; }
         commit({ phase: "signed-out", offered: empty });
@@ -388,7 +453,8 @@ function createAccount(host: AccountHost, store: Store, dataFolders = false) {
       const offered = await fetchModels(active);
       signal.throwIfAborted();
       const wasVerified = verified;
-      if (kind === "sign-in") bump("credentials");
+      if (kind === "sign-in") { bump("credentials"); pendingVerification = undefined; }
+      else if (pendingVerification && pendingVerification.seq <= active.verificationAtStart) pendingVerification = undefined;
       verified = true;
       if (kind === "sign-in" || !wasVerified) renewals++;
       save(keys.signedIn, auth);
@@ -402,7 +468,12 @@ function createAccount(host: AccountHost, store: Store, dataFolders = false) {
         if (handoffSeq > ackedHandoffSeq && !recoveryListeners.size) drainOrphanHandoff(handoffSeq);
       }
     } catch (e) {
-      if (!signal.aborted && same(auth, state.auth) && isSignInRequired(e)) { clearShellKeyCache(); verified = false; save(keys.signedIn); }
+      if (!signal.aborted && same(auth, state.auth) && isSignInRequired(e)) {
+        clearShellKeyCache();
+        pendingVerification = undefined;
+        if (verified) { verified = false; save(keys.signedIn); bump("lost"); }
+        else save(keys.signedIn);
+      }
       throw e;
     }
   }
@@ -410,8 +481,8 @@ function createAccount(host: AccountHost, store: Store, dataFolders = false) {
     const prior = [...inFlight];
     stop();
     const abort = new AbortController(), deadline = new AbortController();
-    const active: Flow = { kind, auth: state.auth, stop: abort, signal: AbortSignal.any([abort.signal, deadline.signal]), phase: "starting" };
-    if (disposed) return messageFor(undefined, active);
+    const active: Flow = { kind, auth: state.auth, stop: abort, signal: AbortSignal.any([abort.signal, deadline.signal]), phase: "starting", startGeneration: changes, verificationAtStart: verificationSeq, retiredLogout: false };
+    if (disposed) return failureFor(undefined, active).message;
     flow = active;
     const t = copy.signIn.timeout;
     const timer = setTimeout(() => deadline.abort(new AgyError(
@@ -424,9 +495,23 @@ function createAccount(host: AccountHost, store: Store, dataFolders = false) {
     void settled.finally(() => inFlight.delete(settled));
     try { await withSignal(task, deadline.signal); }
     catch (e) {
-      const msg = messageFor(deadline.signal.reason ?? e, active);
-      if (flow === active) { flow = undefined; commit({ phase: "failed", error: msg }); if (verified) notifyRecovery(); }
-      return msg;
+      const err = deadline.signal.reason ?? e;
+      if (active.phase === "logging-out" && classifyLogoutError(true, err) === "uncertain") {
+        active.phase = "logout-failed";
+        retireAfterLogout(active, false);
+      }
+      const failure = failureFor(err, active);
+      if (flow === active) {
+        flow = undefined;
+        if (verified && failure.verification) {
+          pendingVerification = { seq: ++verificationSeq, ...(failure.url && { url: failure.url }) };
+          commit({ phase: "signed-in" });
+        } else {
+          commit({ phase: "failed", error: failure.message, errorUrl: failure.url });
+        }
+        if (verified) notifyRecovery();
+      }
+      return failure.message;
     } finally {
       clearTimeout(timer); clearTimeout(active.timer);
       if (flow === active) { if (active.hint) { active.hint = undefined; commit({}); } flow = undefined; }
@@ -436,6 +521,7 @@ function createAccount(host: AccountHost, store: Store, dataFolders = false) {
     get generation() { return changes; },
     get lastChange() { return change; },
     get renewals() { return renewals; },
+    get verificationSeq() { return verificationSeq; },
     noteSignedOutHandoff: (renewalAtStart: number) => {
       clearShellKeyCache();
       if (disposed || verified && renewals <= renewalAtStart) return;
@@ -482,16 +568,28 @@ function createAccount(host: AccountHost, store: Store, dataFolders = false) {
     operation: (): AccountOperation => flow?.kind === "sign-in" ? "signing-in" : flow?.kind === "sign-out" ? "signing-out" : "idle",
     subscribe: (fn: () => void) => { listeners.add(fn); return () => { listeners.delete(fn); }; },
     setAuth: (patch: Partial<Auth>) => {
-      const next = { ...state.auth, ...patch };
+      const next = normalizeAuth({ ...state.auth, ...patch });
       if (same(next, state.auth)) return;
-      clearShellKeyCache(); stop(); reset(); save(keys.auth, next); bump("credentials");
+      clearShellKeyCache(); stop(false); reset(); save(keys.auth, next); bump("credentials");
       commit({ auth: next, phase: "signed-out", offered: empty, error: undefined });
     },
     invalidate: (gen: number) => {
       if (gen !== changes || !verified) return false;
-      clearShellKeyCache(); verified = false; save(keys.signedIn); bump("lost");
+      clearShellKeyCache(); pendingVerification = undefined; verified = false; save(keys.signedIn); bump("lost");
       commit(state.phase === "signed-in" ? { phase: "signed-out", error: undefined } : {});
       return true;
+    },
+    noteVerification: (gen: number, url?: string) => {
+      if (disposed || gen !== changes || !verified) return;
+      const next = url ? { url } : {};
+      const visibleChanged = !state.verification || state.verification.url !== next.url;
+      pendingVerification = { seq: ++verificationSeq, ...next };
+      if (visibleChanged) commit({});
+    },
+    clearVerification: (gen: number, seenSeq: number) => {
+      if (!pendingVerification || gen !== changes || pendingVerification.seq > seenSeq) return;
+      pendingVerification = undefined;
+      commit({});
     },
     learn: (auth: Auth, options: Json[], fallback?: string) => {
       if (!same(state.auth, auth)) return;
@@ -524,8 +622,13 @@ function createAccount(host: AccountHost, store: Store, dataFolders = false) {
     },
     signOut: () => { clearShellKeyCache(); bump("credentials"); return begin("sign-out"); },
     refresh: () => { clearShellKeyCache(); void begin("refresh"); },
-    cancel: () => { if (flow && state.phase !== "signing-out") { stop(); commit({ phase: verified ? "signed-in" : "signed-out", error: undefined }); if (verified) notifyRecovery(); } },
-    dispose: () => { disposed = true; clearShellKeyCache(); keyRead = undefined; ackedHandoffSeq = handoffSeq; stop(); listeners.clear(); recoveryListeners.clear(); activeClients.clear(); unconfirmedExits.clear(); },
+    cancel: () => {
+      if (!flow || state.phase === "signing-out") return;
+      stop();
+      commit({ phase: verified ? "signed-in" : "signed-out" });
+      if (verified) notifyRecovery();
+    },
+    dispose: () => { disposed = true; clearShellKeyCache(); pendingVerification = undefined; keyRead = undefined; ackedHandoffSeq = handoffSeq; stop(false); listeners.clear(); recoveryListeners.clear(); activeClients.clear(); unconfirmedExits.clear(); },
   };
 }
 export type Account = ReturnType<typeof createAccount>;

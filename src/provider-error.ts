@@ -3,7 +3,7 @@ import { copy } from "./copy";
 import { cut, fields } from "./tools";
 
 export type SessionLog = { max: number; reached: boolean; inode?: string; type?: number; status?: number; payload?: string; plannerFinal?: boolean; userInputs?: number };
-export type TurnFailure = { message: string; broken: boolean; retry: boolean; quota?: true; signInRequired?: true; detail?: string; modelUnavailable?: string };
+export type TurnFailure = { message: string; broken: boolean; retry: boolean; quota?: true; signInRequired?: true; verificationRequired?: true; verificationUrl?: string; detail?: string; modelUnavailable?: string };
 export const AUTH_GRANT_RE = /\b(?:invalid_rapt|invalid_grant)\b/i;
 const sameLog = (a: SessionLog, b: SessionLog) => !a.inode || a.inode === b.inode;
 export const logStepAfter = (before: SessionLog, after?: SessionLog) => after && sameLog(before, after) && after.max > before.max ? after : undefined;
@@ -364,7 +364,7 @@ function classifyStructured(failure: ReturnType<typeof parseErrorText>, reason: 
   if (reason === "refusal" || /\breason:QUOTA_EXHAUSTED\b|\\?"reason\\?"\s*:\s*\\?"QUOTA_EXHAUSTED\\?"/.test(text)) return quota();
   if (/\bmessages\.\d+\.content\.\d+(?:\.thinking\.signature: Field required|: Invalid \x60signature\x60 in \x60thinking\x60 block)/.test(text) || malformed(failure)) return broken;
   const ver = verificationUrl(text);
-  if (ver) return { message: copy.error.accountVerification(ver.url), broken: checkpoint, retry: false };
+  if (ver) return { message: copy.error.accountVerification, broken: checkpoint, retry: false, verificationRequired: true, ...(ver.url && { verificationUrl: ver.url }) };
   if (code === "429" || name === "RESOURCE_EXHAUSTED" || /(?<![A-Z_])(?:RESOURCE_EXHAUSTED|NON_RETRYABLE_QUOTA_EXCEEDED)\b/.test(text) || THIRD_PARTY_QUOTA_RE.test(text)) return quota();
   if (checkpoint) return broken;
   if (text.includes("failed to fetch BAIC admin controls: fetching BAIC config: context deadline exceeded"))
