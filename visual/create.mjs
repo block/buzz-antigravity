@@ -106,7 +106,7 @@ export default [
     await method(sign).click();
     const options = page.getByRole("listbox").getByRole("option");
     await options.first().waitFor();
-    assert.deepEqual(await options.allInnerTexts(), ["oauth-business", "gemini-api-key", "agent-platform"].map((id) => copy.signIn.labels[id]));
+    assert.deepEqual(await options.allInnerTexts(), ["oauth-personal", "oauth-business", "gemini-api-key", "agent-platform"].map((id) => copy.signIn.labels[id]));
     const last = options.last();
     assert.equal(await last.evaluate((el) => {
       const { left, top, width, height } = el.getBoundingClientRect();

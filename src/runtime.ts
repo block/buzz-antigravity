@@ -1,9 +1,9 @@
 import type { Delivery, HarnessConversation, HarnessKit, McpHandler, StandaloneTurn, TurnFolderErrorCode, TurnResult } from "@buzz/author";
-import { AcpError, AgyError, ModelUnavailableError, ProcessExited, SetupTimeoutError, SignInRequired, acpErrorText, authFailure, createAcp, isCrashLogCandidate, isDiskFullError, isMcpInitFailure, isMissingSessionError,
-  isPromptBlockedError, isSignInRequired, signInDetail, type Acp, type Spawn } from "./acp";
+import { AccountVerificationRequired, AcpError, AgyError, ModelUnavailableError, ProcessExited, SetupTimeoutError, SignInRequired, acpErrorText, authFailure, createAcp, isCrashLogCandidate, isDiskFullError, isMcpInitFailure, isMissingSessionError,
+  isPromptBlockedError, isSignInRequired, signInDetail, verificationChallenge, type Acp, type Spawn } from "./acp";
 import { Account, SESSION_CLOSE_TIMEOUT_MS, choices, setupCall, turnAdmission } from "./account";
 import { parsePromptSections, type Activity, type ActivityEvent } from "./activity";
-import { AGENT_PLATFORM, DEFAULT_MODEL_ID, STORAGE_KEYS, acpAuthMethod, config as settings, configuredModel, isRouteModel, isWorkspaceValid, missingEnterpriseAuthMethod, outdatedAcpVersion, slots, supportsPostPromptStream, usesBrowser, usesSavedModel, withSignal,
+import { AGENT_PLATFORM, DEFAULT_MODEL_ID, STORAGE_KEYS, config as settings, configuredModel, isRouteModel, isWorkspaceValid, outdatedAcpVersion, resolveAcpAuthMethod, slots, supportsPostPromptStream, usesBrowser, usesSavedModel, withSignal,
   type Config, type Runtime as RuntimeContract, type SessionPlace } from "./config";
 import { copy } from "./copy";
 import { AttachmentError, combineUsage, flushUsage, hasUsage, promptContent, readRecord, recordUsage, records, trimUsage, usdCost } from "./delivery-data";
@@ -81,7 +81,7 @@ type Session = {
   wirePrompts: Set<WirePrompt>; readonly openWirePrompts: number; hasLiveWirePrompt(at?: number, carry?: TurnCarryover): boolean; openHooks: number;
 };
 type Run = {
-  member: string; key: string; execKey?: string; started: number; readonly renewalAtStart: number; stop: AbortController; result: Promise<RunResult>;
+  member: string; key: string; execKey?: string; started: number; readonly renewalAtStart: number; verificationAtStart: number; stop: AbortController; result: Promise<RunResult>;
   compact?: boolean; whole?: boolean; folderFallback?: boolean; ephemeral?: boolean; prompted?: boolean;
   place?: HarnessConversation; owner?: Delivery; wakeRoot?: string; reply: ReplyFacts;
   generation?: number; terminalize?: boolean; hookTerminated?: boolean;
@@ -483,7 +483,7 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
   function enqueue(member: string, key: string, outer: AbortSignal | undefined, flags: Partial<Run>,
     exec: (run: Run, signal: AbortSignal, previous?: Promise<unknown>) => Promise<RunResult>, reserved?: Lane) {
     const lane = reserved ?? reserve(laneKey(member, key)), stop = new AbortController(), signal = anySig(stop.signal, outer);
-    const run: Run = { member, key, started: now(), renewalAtStart: account.renewals, stop, reply: NO_REPLY, ...flags, result: Promise.resolve(stopped) };
+    const run: Run = { member, key, started: now(), renewalAtStart: account.renewals, verificationAtStart: account.verificationSeq, stop, reply: NO_REPLY, ...flags, result: Promise.resolve(stopped) };
     const previous = lane.previous?.catch(() => undefined);
     runs.add(run);
     run.result = exec(run, signal, previous ? withSignal(previous, signal) : undefined).finally(() => {
@@ -496,13 +496,16 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
   }
   function failureInfo(err: unknown, generation?: number) {
     const errorCode = turnFolderErrorCode(err);
-    const signIn = !errorCode && isSignInRequired(err), cleared = signIn && generation !== undefined ? account.invalidate(generation) : undefined;
+    const verification = !errorCode ? verificationChallenge(err) : undefined;
+    if (verification && generation !== undefined) account.noteVerification(generation, verification.url);
+    const signIn = !errorCode && !verification && isSignInRequired(err), cleared = signIn && generation !== undefined ? account.invalidate(generation) : undefined;
     const signedOut = signIn || err instanceof AccountChanged && err.lost;
     const detail = signIn ? signInDetail(err) : "";
     const exitFailure = err instanceof ProcessExited ? classifyProcessExit(err.code, err.stderr) : undefined;
     const mcpInit = isMcpInitFailure(err);
     const diskFull = !exitFailure && !mcpInit && isDiskFullError(err);
     const base = errorCode ? (err instanceof Error && err.message ? err.message : TURN_FOLDER_MESSAGES[errorCode])
+      : verification ? copy.error.accountVerification
       : signIn ? (detail ? `${copy.error.signInRequired} ${detail}` : copy.error.signInRequired)
       : exitFailure ? exitFailure.message
       : mcpInit ? copy.error.mcpServerInitFailed
@@ -853,8 +856,9 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
         proc.rpc.start((id, opts) => withRoom(() => host.spawn(id, opts), signal, true), cwd, launch, proc.agent, { signal }),
         signal,
       );
-      if (missingEnterpriseAuthMethod(proc.auth.method, hello)) throw new AgyError(copy.error.enterpriseAuthUnsupported);
-      proc.authMethod = acpAuthMethod(proc.auth.method, hello);
+      const resolved = resolveAcpAuthMethod(proc.auth.method, hello);
+      if (!resolved.ok) throw new AgyError(resolved.error);
+      proc.authMethod = resolved.methodId;
       proc.version = typeof hello.agentInfo?.version === "string" ? hello.agentInfo.version : undefined;
       host.initialized?.(proc.version);
       if (disposed || !proc.rpc.connected) throw cancellation();
@@ -1054,13 +1058,15 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
         if (err instanceof Retired) throw err;
         err = await upgradeProcDiskFull(proc, err, signal);
         signal.throwIfAborted();
+        const ver = verificationChallenge(err);
+        if (ver) throw ver;
         const step = resumeStep(attempt, method, err, proc.rpc.gone.reason);
         if (step.step === "fail") throw err;
         if (step.step === "reauthenticate_then_retry") {
           try { await reauthenticate(proc, signal); }
           catch (reauthErr) {
             signal.throwIfAborted();
-            if (reauthErr instanceof SignInRequired || reauthErr instanceof SetupTimeoutError || reauthErr instanceof ProcessExited ||
+            if (reauthErr instanceof AccountVerificationRequired || reauthErr instanceof SignInRequired || reauthErr instanceof SetupTimeoutError || reauthErr instanceof ProcessExited ||
               proc.rpc.gone.aborted || !(reauthErr instanceof AcpError || reauthErr instanceof AgyError)) throw reauthErr;
             const authSuffix = reauthErr instanceof AgyError && reauthErr.message.startsWith(`${copy.error.authFailed} `)
               ? reauthErr.message.slice(copy.error.authFailed.length + 1) : reauthErr.message;
@@ -1182,14 +1188,14 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
     const signal = anySig(ownerSignal, lost), postStream = !compact && supportsPostPromptStream(proc.version);
     const recent = slot.ctrl.phase === "acquiring" ? slot.ctrl.parking : undefined, fallbackModel = fresh ? optVal(slot, "model") : undefined;
     const model = () => { const v = optVal(slot, "model"); return typeof v === "string" && v ? v : undefined; };
-    let driving = true, started = false, active = false, completed = false, sent = false, keepAlive = false;
+    let driving = true, started = false, active = false, completed = false, sent = false, keepAlive = false, providerConfirmed = false;
     let transport: { error: unknown } | undefined, questionFailure: { error: unknown } | undefined, ending: TurnEnd | undefined;
     let usage: Json | undefined, cost: number | undefined, timer: ReturnType<typeof setTimeout> | undefined, endedModel = "";
     let shown = delivery, firstPrepared: Awaited<ReturnType<typeof promptContent>>["prepared"], cursor = fulfilled.recovered ? undefined : savedRow?.cursor;
     let sequence = 0, release: (() => void) | undefined, question: Promise<unknown> | undefined, previousStep = "";
     let settleVerifiedSteers: ((retired: boolean) => void) | undefined;
     const runningTools = new Set<Promise<unknown>>(), stepTools = new Map<string, ToolSnapshot>();
-    type Obs = { abort: AbortController; started: boolean; output: boolean; tool: boolean; text: string; usage: boolean; previousCost: number };
+    type Obs = { abort: AbortController; started: boolean; slash: boolean; output: boolean; tool: boolean; text: string; usage: boolean; previousCost: number };
     const livePrompts = new Map<number, Obs>(), observations = new Map<number, Obs>(), readingOutcomes = new Set<number>(), deferred = new Map<number, () => void>();
     const turnWirePrompts = new Set<WirePrompt>();
     let resolveDone!: (v: TurnEnd) => void, rejectDone!: (e: unknown) => void;
@@ -1407,6 +1413,7 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
         if (isToolUpdateKind(kind)) out.output = out.tool = true;
         if (kind === "plan" || kind === "plan_update") out.output = true;
         if (kind === "usage_update" && (usdCost(data) ?? 0) > out.previousCost) out.usage = true;
+        if (out.usage || !out.slash && (out.output || out.tool)) providerConfirmed = true;
       }
       machine.onFrame(now(), data);
     };
@@ -1462,7 +1469,8 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
       if (hooks.delivery?.current() === false) return "withdrawn" as const;
       const seq = ++sequence, abort = new AbortController();
       let submittedModel = model() ?? "";
-      const prompt: Obs = { abort, started: false, output: false, tool: false, text: "", usage: false, previousCost: 0 };
+      const txt = content.find(r => r.type === "text")?.text, slashCommand = typeof txt === "string" && isSlashCommand(txt);
+      const prompt: Obs = { abort, started: false, slash: slashCommand, output: false, tool: false, text: "", usage: false, previousCost: 0 };
       livePrompts.set(seq, prompt);
       const begin = () => {
         submittedModel = model() ?? submittedModel;
@@ -1527,7 +1535,6 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
           void (async () => {
             const after = before ? await probe(s => probeLog(before.max, s, logTurnStart(before, machine.firstBaseline))) : undefined;
             const last = before && logStepAfter(before, after), holdBaseline = after ?? before;
-            const txt = content.find(r => r.type === "text")?.text, slashCommand = typeof txt === "string" && isSlashCommand(txt);
             const ev = last ?? (before && after && (!before.inode || before.inode === after.inode) ? after : undefined);
             let failure = turnFailure(res.stopReason, last, now(), answeredPreviously(), submittedModel);
             let hasPending = false;
@@ -1544,6 +1551,7 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
                 else if (!machine.hookTerminated && !hasPending && isSilentEmptyTurn({ sawOutput: prompt.output, hasUsage: prompt.usage || hasUsage(res.usage), before, after, slashCommand }))
                   failure = { message: copy.error.emptyTurn, broken: false, retry: false };
               }
+              if (!failure && (!slashCommand || prompt.usage || hasUsage(res.usage))) providerConfirmed = true;
               if (holdBaseline) slot.log = holdBaseline;
               machine.onPromptSettled(seq, now(), res.stopReason, { failure, holdBaseline });
             });
@@ -1657,6 +1665,7 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
       if (err !== undefined) return failureInfo(err, run.generation);
       const rawErr = typeof resp?.error?.message === "string" ? resp.error.message : "";
       const classified = rawErr ? classifyErrorText(rawErr) : undefined;
+      if (classified?.verificationRequired) return failureInfo(new AccountVerificationRequired(classified.verificationUrl), run.generation);
       return classified?.signInRequired ? failureInfo(new SignInRequired(classified.detail), run.generation)
         : { message: classified?.message ?? (rawErr ? providerFailureMessage(rawErr) : copy.error.providerTurnFailed), notify: false, stopped: false, signedOut: false };
     };
@@ -2039,9 +2048,11 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
       if (final.outcome === "stopped") { retireProc(proc); if (!rpc.connected) run.terminalize = true; await drain().catch(() => undefined); return finishResult(stopped, false); }
       if (final.outcome === "failed") {
         if (final.failure?.signInRequired) throw new SignInRequired(final.failure.detail);
+        if (final.failure?.verificationRequired) throw new AccountVerificationRequired(final.failure.verificationUrl);
         if (final.failure?.modelUnavailable) throw new ModelUnavailableError(final.failure.modelUnavailable, final.failure.message);
         throw new AgyError(final.failure?.message ?? copy.error.turnFailed);
       }
+      if (providerConfirmed && run.generation !== undefined) account.clearVerification(run.generation, run.verificationAtStart);
       if (compact) { slot.compactions++; clearDigest(slot); }
       else if (model()) {
         slot.answeredModel = model();
@@ -2081,6 +2092,7 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
     }
   }
   async function execute(delivery: Delivery, run: Run, owner: AbortSignal, record: ToolLog, standalone?: StandaloneTurn["prompt"], usageWake?: string) {
+    run.verificationAtStart = account.verificationSeq;
     const cfg = settings(delivery.config), period = wakePeriod(delivery);
     const agent = agentIdentity(delivery.agent);
     if (!agent) throw new AgyError(copy.error.credentialBindFailed);
@@ -2230,7 +2242,7 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
         if (expired()) { if (began) finishRec(record, "failed", copy.error.turnTimeout, r.terminalize); return failed(copy.error.turnTimeout); }
         if (signal.aborted || disposed) { if (began) finishRec(record, "stopped", undefined, r.terminalize); return stopped; }
         const effectiveErr = r.folderFallback && !r.prompted &&
-          !turnFolderErrorCode(err) && !isSignInRequired(err) && !isDiskFullError(err) && !(err instanceof AccountChanged) &&
+          !turnFolderErrorCode(err) && !isSignInRequired(err) && !verificationChallenge(err) && !isDiskFullError(err) && !(err instanceof AccountChanged) &&
           !(err instanceof AccountChanging) && !(err instanceof ModelUnavailableError) && !(err instanceof AttachmentError)
           ? new FallbackTurnError("fallback-session-unavailable")
           : err;
@@ -2261,13 +2273,14 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
     const runId = crypto.randomUUID(), record: ToolLog = e => activity?.(delivery.agent.key, place.key, e, runId);
     record({ type: "start", where: place.where, conversation: true, asked: "/logout", ...author(delivery) });
     const err = !owner ? copy.signIn.logoutNotOwner : account.operation() !== "idle" ? copy.error.signInChanging : await account.signOut();
-    const text = err ?? copy.signIn.signedOutFromChat;
-    if (err) finishRec(record, "failed", err);
+    const text = err ? copy.error.withSettingsLink(err, signInLink) : copy.signIn.signedOutFromChat;
+    if (err) finishRec(record, "failed", text);
     try { await kit.reply(delivery.agent, place, text, { notifyOwner: false }); if (!err) record({ type: "posted", text }); }
     finally { if (!err) finishRec(record, "done"); }
-    return err ? failed(err) : { ok: true as const };
+    return err ? failed(text) : { ok: true as const };
   }
   async function compactTurn(run: Run, cfg: Config, row: Saved, signal: AbortSignal, record: ToolLog, agent: AgentIdentity) {
+    run.verificationAtStart = account.verificationSeq;
     const stale = await awaitWarm(laneKey(run.member, run.key), signal);
     if (stale?.ctrl.parked) {
       if (stale.id !== row.id) await withSignal(closeSlot(stale, "replaced"), signal);

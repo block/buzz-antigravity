@@ -1,4 +1,4 @@
-import { AcpError, SetupTimeoutError, isDiskFullError, isMcpInitFailure, isMissingSessionError, isResumeConnectionLoss } from "./acp";
+import { AcpError, SetupTimeoutError, isDiskFullError, isMcpInitFailure, isMissingSessionError, isResumeConnectionLoss, verificationChallenge } from "./acp";
 import { base64 } from "./prompt";
 import { copy } from "./copy";
 import type { Json } from "./host";
@@ -37,6 +37,7 @@ export function isProcessInUse(
 export type ResumeState = { attempt: "resume" | "reauthed" | "fresh"; process: "original" | "replaced" };
 export const initialResumeState = (resume: boolean): ResumeState => ({ attempt: resume ? "resume" : "fresh", process: "original" });
 export function resumeStep(state: ResumeState, method: "session/new" | "session/resume", error: unknown, disconnect: unknown) {
+  if (verificationChallenge(error)) return { step: "fail" } as const;
   const unauth = error instanceof AcpError && error.code === -32000;
   if (unauth && state.attempt !== "reauthed") return { step: "reauthenticate_then_retry", next: { ...state, attempt: "reauthed" } } as const;
   if (method === "session/new" || unauth || isDiskFullError(error) || isMcpInitFailure(error)) return { step: "fail" } as const;

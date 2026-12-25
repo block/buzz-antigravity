@@ -40,10 +40,11 @@ Once installed, click **Check for updates** in **Settings → Agent setup → An
 
 ## Sign-in methods
 
-Three sign-in methods are supported. Consumer Google accounts are intentionally omitted per Google's [Antigravity FAQ](https://antigravity.google/docs/faq/) because Buzz agents run turns triggered by other workspace members and agents:
+Four sign-in methods are supported:
 
-- **Gemini API key** (default): reads `GEMINI_API_KEY` from your login shell on each `agy` launch (honoring `BUZZ_LOGIN_SHELL_ADDITIONAL_EXPORTS` exclusions such as `!GEMINI_API_KEY`); Buzz never stores the key. [Generate a Gemini API key](https://ai.google.dev/gemini-api/docs/api-key) and export it in your shell profile.
+- **Google account**: signs in with a consumer Google account (Google AI Pro, AI Ultra, AI Plus, Free) or Google Workspace account in your browser via Antigravity's unified OAuth flow (`oauth-personal`), with no GCP project required and in-place **Sign in again** (requires `agy` 1.5.28+ for isolated file token storage).
 - **Gemini Enterprise**: requires a **GCP project** and multi-region **GCP location** (`global` recommended; `us` or `eu` incur a regional Vertex surcharge), completing OAuth in your browser.
+- **Gemini API key** (default): reads `GEMINI_API_KEY` from your login shell on each `agy` launch (honoring `BUZZ_LOGIN_SHELL_ADDITIONAL_EXPORTS` exclusions such as `!GEMINI_API_KEY`); Buzz never stores the key. [Generate a Gemini API key](https://ai.google.dev/gemini-api/docs/api-key) and export it in your shell profile.
 - **Agent Platform (Vertex AI)**: requires a **GCP project** and **GCP location** (`global` recommended) and authenticates via Application Default Credentials (`gcloud auth application-default login` or `GOOGLE_APPLICATION_CREDENTIALS`).
 
 Local profile state and credentials are stored under `${XDG_STATE_HOME:-~/.local/state}/buzz-antigravity` (`umask 077`, `chmod 700`) with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` and `AGY_ACP_FORCE_FILE_STORAGE=1`. Existing user configuration (`~/.gemini/config/mcp_config.json`, `~/.gemini/config/rules`, `AGENTS.md`, `GEMINI.md`) and discovered skill directories (`~/.agents/skills`, `~/.gemini/config/skills`, `~/.gemini/antigravity-cli/skills`) are linked into the main profile. Non-browser status checks and model refreshes run in an auth-only sibling profile (`buzz-antigravity-helper`) so external MCP servers never start during setup.
