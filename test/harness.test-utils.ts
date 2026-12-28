@@ -131,8 +131,8 @@ function createFakeAgy(opts: AnyRec = {}) {
   const poke = () => { for (const fn of [...waiters]) if (fn()) waiters.delete(fn); };
   const wait = <T,>(chk: () => T | undefined) => { const v = chk(); return v !== undefined ? Promise.resolve(v) : new Promise<T>((r) => { waiters.add(() => { const h = chk(); return h === undefined ? false : (r(h), true); }); }); };
   const state: AnyRec = {
-    serverName: "Antigravity ACP Server", serverVersion: "1.5.26", protocolVersion: 2, supportsResume: true, supportsClose: true, supportsLogout: true, supportsSystemPromptAppend: true,
-    promptCapabilities: { image: true, audio: true, embeddedContext: true }, authMethods: [{ id: "oauth-business" }, { id: "gemini-api-key" }, { id: "agent-platform" }],
+    serverName: "Antigravity ACP Server", serverVersion: "1.5.28", protocolVersion: 2, supportsResume: true, supportsClose: true, supportsLogout: true, supportsSystemPromptAppend: true,
+    promptCapabilities: { image: true, audio: true, embeddedContext: true }, authMethods: [{ id: "oauth-personal" }, { id: "oauth-business" }, { id: "gemini-api-key" }, { id: "agent-platform" }],
     models: DEFAULT_OFFERED.models.map((m) => ({ ...m, efforts: [...m.efforts] })), defaultModel: "gemini-fast", answer: "done", thought: "thinking",
     usage: { inputTokens: 12, outputTokens: 5 }, hold: false, answerCancel: true, authError: null, onFrame: null, splitSurrogateChunks: [] as string[], ...opts,
   };
@@ -174,7 +174,7 @@ function createFakeAgy(opts: AnyRec = {}) {
           if (!m || rid === undefined) continue;
           if (m === "initialize") emit({ id: rid, result: { protocolVersion: state.protocolVersion, authMethods: state.authMethods, agentInfo: { name: state.serverName, version: state.serverVersion }, agentCapabilities: { loadSession: true, mcpCapabilities: { http: true }, promptCapabilities: state.promptCapabilities, sessionCapabilities: { ...(state.supportsResume && { resume: {} }), ...(state.supportsClose && { close: {} }) }, ...(state.supportsLogout && { auth: { logout: {} } }), ...(state.supportsSystemPromptAppend && { _meta: { antigravity: { systemPrompt: { append: true } } } }) } } });
           else if (m === "authenticate") emit(state.authError ? { id: rid, error: state.authError } : { id: rid, result: {} });
-          else if (m === "auth/logout") emit(state.supportsLogout ? { id: rid, result: {} } : { id: rid, error: { code: -32601, message: "Not found" } });
+          else if (m === "logout") emit(state.supportsLogout ? { id: rid, result: {} } : { id: rid, error: { code: -32601, message: "Not found" } });
           else if (m === "session/new" || m === "session/resume") { const sid = pr.sessionId ?? `11111111-1111-4111-8111-${String(++seq).padStart(12, "0")}`; const cur = sessions.get(sid) ?? { model: state.defaultModel, thought: undefined, cwd: pr.cwd }; sessions.set(sid, cur); emit({ id: rid, result: { sessionId: sid, configOptions: cfgOpts(cur.model, cur.thought) } }); }
           else if (m === "session/set_config_option") {
             const cur = sessions.get(pr.sessionId) ?? { model: state.defaultModel, thought: undefined };
@@ -269,7 +269,7 @@ export function createBuzzHost(applyFn: (ctx: Context) => void, o: HostOpts = {}
   const agentsUi = o.omitAgentsUi ? undefined : createMockAgentsUi(o.agentsUi);
   let snap: AnyRec = o.snapshot ?? { status: "ready", running: [] };
   const prof = o.profilePath ?? "/home/tester/.local/state/buzz-antigravity";
-  const rel = `darwin_arm64\n${JSON.stringify({ version: "1.5.26", url: "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.26-1/darwin-arm/cli_mac_arm64.tar.gz", sha512: "a".repeat(128) })}\n`;
+  const rel = `darwin_arm64\n${JSON.stringify({ version: "1.5.28", url: "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.28-1/darwin-arm/cli_mac_arm64.tar.gz", sha512: "a".repeat(128) })}\n`;
   const handlers: Record<string, (i?: string) => Promise<string | null>> = {
     "agy-check": async (i) => (i === "present\n" ? (o.present === false ? null : "/usr/local/bin/agy\n") : ""), release: async () => o.releaseOutput ?? rel,
     profile: async () => (o.profileCa ? `${prof}\n${o.profileCa}` : `${prof}\n`), "login-shell-key": async () => (o.shellKey === undefined ? "fake-terminal-api-key" : o.shellKey),

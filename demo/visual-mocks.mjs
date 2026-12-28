@@ -4,6 +4,7 @@ const state = globalThis.__BUZZ_VISUAL_STATE__;
 const config = { scope: "channel" };
 
 const auth = (method, project = "", location = "") => ({ method, project, location });
+const google = auth("oauth-personal");
 const apiKey = auth("gemini-api-key");
 const enterprise = auth("oauth-business", "lantern-demo", "us-central1");
 const platform = auth("agent-platform", "lantern-demo", "us-central1");
@@ -40,20 +41,24 @@ const states = {
   "settings-model-unavailable": { config: { model: "lantern-classic", effort: "retired" }, account: signedIn(apiKey, visualCatalog) },
 
   "account-method-menu": fresh,
+  "account-signed-out-google": out(google),
   "account-signed-out-api-key": out(apiKey),
   "account-signed-out-platform": out(platform),
   "account-signed-out-enterprise": out(enterprise),
   "account-platform-needs-project": out(auth("agent-platform")),
   "account-enterprise-needs-project": out(auth("oauth-business")),
   "account-browser": out(enterprise, { authenticate: "pending" }),
+  "account-browser-google": out(google, { authenticate: "pending" }),
   "account-verifying": out(apiKey, { authenticate: "pending" }),
   "account-refreshing": { account: signedIn(apiKey), authenticate: "pending" },
   "account-api-key-missing": out(apiKey, { shellKey: "" }),
   "account-shell-read-failed": out(apiKey, { shellKey: null }),
   "account-credentials-rejected": out(platform, { authenticate: "rejected" }),
+  "account-verification-required": out(google, { authenticate: "verification" }),
   "account-no-models": out(apiKey, { models: "none" }),
   "account-profile-failed": out(apiKey, { profile: "failed" }),
   "account-signed-in": { account: signedIn(apiKey) },
+  "account-signed-in-google": { account: signedIn(google) },
   "account-signed-in-enterprise": { account: signedIn(auth("oauth-business", "lantern-demo", "global")) },
   "account-signed-in-platform": { account: signedIn(platform) },
   "account-long-project": { account: signedIn(auth("agent-platform", longProject, "us-central1")) },

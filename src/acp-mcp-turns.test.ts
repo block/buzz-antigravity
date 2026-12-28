@@ -165,7 +165,7 @@ const v403 = (url: string) => outcomeRow(JSON.stringify({ error: { code: 403, st
     { name: "quota", log: outcomeRow("RESOURCE_EXHAUSTED: quota exceeded, retryDelay: 42s"), stop: "refusal", match: /quota|limit|42/i, forbid: /^$/, left: 1 },
     { name: "T1 78B", log: `431\n${JSON.stringify([{ max: 3, type: 17, status: null, payload: encodeErrorStepPayload("RESOURCE_EXHAUSTED: quota limit reached for model gemini-fast, retryDelay: 35s", Uint8Array.of(0xfa, 0x01)), reached: 1 }])}`, stop: "end_turn", match: /quota|limit|35/i, forbid: /NRESOURCE_EXHAUSTED/, left: 1 },
     { name: "M10 sig", log: outcomeRow("messages.0.content.0.thinking.signature: Field required"), stop: "end_turn", match: /session|reset|start|again/i, forbid: /^$/, left: 0 },
-    { name: "403 ok", log: v403("https://accounts.google.com/signin/continue?sarp=1"), stop: "end_turn", match: /https:\/\/accounts\.google\.com\/signin\/continue\?sarp=1/, forbid: /^$/, left: 1 },
+    { name: "403 ok", log: v403("https://accounts.google.com/signin/continue?sarp=1"), stop: "end_turn", match: /Verify your Google account in \[Antigravity settings\]\(buzz:\/\/settings/, forbid: /accounts\.google\.com|sarp=1/, left: 1 },
     { name: "403 strip", log: v403("https://evil.example/phish"), stop: "end_turn", match: /verify|google|account/i, forbid: /evil\.example/, left: 1 },
     { name: "redact+ReDoS", log: outcomeRow(`Error 500, Message: \x1b[31merr\x1b(B\u202E\u200B\u2066\uFEFF Bearer jwt-secret sk-live-99999999999999999999 https://u:p@api.example/v1?api_key=leak ${"x".repeat(4000)}, Status: INTERNAL`), stop: "end_turn", match: /err Bearer \[REDACTED\] \[REDACTED\] https:\/\/api\.example\/v1/, forbid: /jwt-secret|sk-live-999|u:p@|api_key=leak|\x1b|\(B|[\u200B\u202E\u2066\uFEFF]/, left: 1 },
     { name: "media-budget-brick", log: `431\n${JSON.stringify([{ max: 6, type: 17, status: 3, payload: encodeErrorStepPayload("agent executor error: pre-invocation hook: context summarization: resolving message[4] media: mediaresolve: request inline media budget exceeded: request media exceeds limit 25165824"), reached: 1 }])}`, stop: "end_turn", match: /inline media limit.*fresh session/i, forbid: /mediaresolve|25165824/, left: 0 },
@@ -758,7 +758,7 @@ const v403 = (url: string) => outcomeRow(JSON.stringify({ error: { code: 403, st
       await withHost(apply, { agyOptions: { onFrame: onPrompt((f, ctx) => (step < errs.length ? ctx.emit({ id: f.id, error: errs[step++] }) : endTurn(ctx, f))) } }, async (h) => {
         const [r1, r2, r3, r4] = [await h.runTurn("q-delay"), await h.runTurn("val-url"), await h.runTurn("non-retry"), await h.runTurn("healthy")];
         expect([r1.ok, r2.ok, r3.ok, r4.ok, h.agy.frames.filter((f) => f.method === "session/new").length]).toEqual([false, false, false, true, 1]);
-        expect([/usage limit\. Try again after /i.test(h.replies[0]), h.replies[1].includes("https://accounts.google.com/signin/continue?sarp=1"), /usage limit/i.test(h.replies[2])]).toEqual([true, true, true]);
+        expect([/usage limit\. Try again after /i.test(h.replies[0]), /Verify your Google account in \[Antigravity settings\]\(buzz:\/\/settings/.test(h.replies[1]) && !/accounts\.google\.com|sarp=1/.test(h.replies[1]), /usage limit/i.test(h.replies[2])]).toEqual([true, true, true]);
       });
     } finally { clock.restore(); }
   });

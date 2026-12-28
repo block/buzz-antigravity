@@ -53,13 +53,13 @@ export type AgentIdentity = Readonly<{ pubkey: string; relay: string }>;
 
 type Observable = { subscribe(listener: () => void): () => void };
 type Snapshot<T> = Observable & { snapshot(): T };
-export type SignInMethod = "oauth-business" | "gemini-api-key" | "agent-platform";
+export type SignInMethod = "oauth-personal" | "oauth-business" | "gemini-api-key" | "agent-platform";
 export type Auth = { method: string; project: string; location: string };
 export type Choice = { id: string; label: string; description?: string };
 export type ModelChoice = Choice & { efforts?: readonly Choice[] };
 export type Offered = { models: readonly ModelChoice[]; defaultModel?: string };
 export type AccountPhase = "signed-out" | "browser" | "verifying" | "signed-in" | "signing-out" | "failed";
-export type AccountSnapshot = { auth: Auth; phase: AccountPhase; verified?: boolean; error?: string; hint?: string; offered: Offered };
+export type AccountSnapshot = { auth: Auth; phase: AccountPhase; verified?: boolean; error?: string; errorUrl?: string; verification?: { readonly url?: string }; hint?: string; offered: Offered };
 export type AccountChange = "credentials" | "lost";
 export type AccountOperation = "idle" | "signing-in" | "signing-out";
 export type ReleaseInfo = { version: string; url: string; sha512: string };

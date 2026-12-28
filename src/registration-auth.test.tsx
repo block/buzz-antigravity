@@ -256,6 +256,7 @@ describe("registration, capabilities, config, auth & readiness", () => {
   });
 
   it.each([
+    { auth: { method: "oauth-personal", project: "", location: "" }, gac: null, key: null, prof: "/home/tester/.local/state/buzz-antigravity\n/etc/ssl/ca.crt\nen_US.UTF-8", lc: "en_US.UTF-8" },
     { auth: { method: "gemini-api-key", project: "", location: "" }, gac: null, key: "AIza-SECRET-NO-PERSIST", prof: "/home/tester/.local/state/buzz-antigravity\n/etc/ssl/ca.crt\nen_US.UTF-8", lc: "en_US.UTF-8" },
     { auth: { method: "agent-platform", project: "my-proj", location: "us-central1" }, gac: undefined, key: null, prof: "/home/tester/.local/state/buzz-antigravity\n/etc/ssl/ca.crt", lc: undefined },
     { auth: { method: "oauth-business", project: "ent-proj", location: "global" }, gac: null, key: null, prof: "/home/tester/.local/state/buzz-antigravity\n/etc/ssl/ca.crt\nen_US.UTF-8", lc: "en_US.UTF-8" },
@@ -274,7 +275,7 @@ describe("registration, capabilities, config, auth & readiness", () => {
   });
 
   it("discovers efforts via helper profile, handles corrupt storage, /logout & -32000", async () => {
-    localStorage.setItem(AUTH_KEY, JSON.stringify({ method: "oauth-personal", project: "", location: "" }));
+    localStorage.setItem(AUTH_KEY, JSON.stringify({ method: "unknown-method", project: "", location: "" }));
     localStorage.setItem(MODELS_KEY, "{bad");
     const removed: string[] = [];
     await withHost(apply, { commandHandlers: { "setup-folder": async (i) => (i === "new\n" ? "/tmp/buzz-antigravity-setup-PrObE123\n" : i?.startsWith("remove\n") ? (removed.push(i), "") : "") } }, async (h) => {
@@ -408,7 +409,7 @@ describe("registration, capabilities, config, auth & readiness", () => {
           endTurn(ctx, f);
         }),
       },
-      onSpawn: async (id: string, o: AnyRec) => (id !== "install" ? null : o.args?.[0] === "stage" ? (o.onStdout?.("/home/tester/.local/bin/.agy-install.Ab12Cd\n"), proc()) : o.args?.[0] === "verify" ? (hUpd.agy.state.serverVersion = "1.5.26", hUpd.agy.spawn("agy", { ...o, args: o.args?.slice(2) })) : proc()),
+      onSpawn: async (id: string, o: AnyRec) => (id !== "install" ? null : o.args?.[0] === "stage" ? (o.onStdout?.("/home/tester/.local/bin/.agy-install.Ab12Cd\n"), proc()) : o.args?.[0] === "verify" ? (hUpd.agy.state.serverVersion = "1.5.28", hUpd.agy.spawn("agy", { ...o, args: o.args?.slice(2) })) : proc()),
     });
     try {
       await hUpd.type.provider.check(); await hUpd.waitForProvider((s) => s.update?.status === "available");
@@ -417,7 +418,7 @@ describe("registration, capabilities, config, auth & readiness", () => {
       const askSpawn = hUpd.agy.spawns.at(-1)!;
       expect([hUpd.type.provider.snapshot().version, hUpd.agy.spawns[0].killed + hUpd.agy.spawns[0].ended]).toEqual(["1.5.25", 0]);
       render(React.createElement(hUpd.type.provider.DialogBody, { onClose: () => {} }));
-      fireEvent.click(screen.getByRole("button", { name: /Update to 1\.5\.26/i }));
+      fireEvent.click(screen.getByRole("button", { name: /Update to 1\.5\.28/i }));
       await hUpd.waitForProvider((s) => s.update?.status === "up-to-date");
       askRelease.resolve(); expect((await inflight).ok).toBe(true); await flush(20);
       expect([hUpd.agy.spawns[0].killed + hUpd.agy.spawns[0].ended > 0, hUpd.agy.spawns[1].killed + hUpd.agy.spawns[1].ended, hUpd.agy.spawns[2].killed + hUpd.agy.spawns[2].ended, askSpawn.killed + askSpawn.ended]).toEqual([true, 0, 0, 0]);
@@ -539,6 +540,47 @@ describe("registration, capabilities, config, auth & readiness", () => {
         expect((await h.runTurn(auth.method)).ok).toBe(true);
         expect(h.agy.frames.filter((f) => f.method === "authenticate").map((f) => f.params.methodId)).toEqual([expected]);
       });
+    }
+
+    for (const serverVersion of ["1.5.27", undefined] as const) {
+      localStorage.clear();
+      const personalOnly = { serverVersion, authMethods: [{ id: "oauth-personal" }, { id: "gemini-api-key" }] };
+      await withHost(apply, { agyOptions: personalOnly }, async (h) => {
+        await h.type.provider.check();
+        render(React.createElement(h.type.provider.DialogBody, { onClose: () => {} }));
+        fireEvent.change(screen.getByRole("combobox", { name: /sign-in method|method/i }), { target: { value: "oauth-business" } });
+        fireEvent.change(screen.getByLabelText(/project/i), { target: { value: "ent-proj" } });
+        fireEvent.change(screen.getByLabelText(/location/i), { target: { value: "us-central1" } });
+        fireEvent.click(screen.getByRole("button", { name: /^Sign in$/i }));
+        await waitForDom(() => /compatible Gemini Enterprise sign-in method/i.test(document.body.textContent ?? ""));
+        expect(h.agy.frames.filter((f) => f.method === "logout" || f.method === "authenticate")).toHaveLength(0);
+      });
+      cleanup(); localStorage.clear();
+
+      seedSignedIn(localStorage, { method: "oauth-business", project: "ent-proj", location: "us-central1" });
+      await withHost(apply, { agyOptions: personalOnly }, async (h) => {
+        await h.type.provider.check();
+        const res = await h.runTurn("ent-old-fallback");
+        expect([res.ok, h.agy.frames.filter((f) => f.method === "logout" || f.method === "authenticate").length]).toEqual([false, 0]);
+
+        render(React.createElement(h.type.provider.DialogBody, { onClose: () => {} }));
+        fireEvent.click(screen.getByRole("button", { name: /^Sign out$/i }));
+        fireEvent.click(screen.getByRole("button", { name: /^Sign out$/i }));
+        await waitForDom(() => /compatible Gemini Enterprise sign-in method/i.test(document.body.textContent ?? ""));
+        expect([
+          h.agy.frames.filter((f) => f.method === "logout" || f.method === "authenticate").length,
+          h.store.get(SIGNED_IN_KEY) !== null,
+        ]).toEqual([0, true]);
+
+        const outRes = await h.runTurn("/logout", { senderPubkey: "owner-pubkey" });
+        expect([
+          outRes.ok,
+          /compatible Gemini Enterprise sign-in method/i.test(h.replies.at(-1) ?? ""),
+          h.agy.frames.filter((f) => f.method === "logout" || f.method === "authenticate").length,
+          h.store.get(SIGNED_IN_KEY) !== null,
+        ]).toEqual([false, true, 0, true]);
+      });
+      cleanup();
     }
   });
 
@@ -1454,5 +1496,641 @@ describe("registration, capabilities, config, auth & readiness", () => {
       });
       cleanup();
     } finally { clock.restore(); }
+  });
+
+  it("supports Google account (oauth-personal) sign-in, GCP stripping, logout-before-reauth, and refresh without logout", async () => {
+    const profilePayloads: string[] = [];
+    await withHost(apply, {
+      commandHandlers: {
+        profile: async (input) => {
+          if (input) profilePayloads.push(input);
+          return "/home/tester/.local/state/buzz-antigravity\n";
+        },
+      },
+    }, async (h) => {
+      await h.type.provider.check();
+      render(React.createElement(h.type.provider.DialogBody, { onClose: () => {} }));
+      fireEvent.change(screen.getByRole("combobox", { name: /sign-in method|method/i }), { target: { value: "oauth-personal" } });
+      expect([
+        screen.queryByLabelText(/GCP project/i),
+        screen.queryByLabelText(/GCP location/i),
+        screen.queryByRole("link", { name: /Generate a Gemini API key/i }),
+      ]).toEqual([null, null, null]);
+
+      fireEvent.click(screen.getByRole("button", { name: /^Sign in$/i }));
+      await h.waitForProvider((s) => s.readiness === "ready");
+      await flush(10);
+
+      const signInMethods = h.agy.frames.map((f) => f.method).filter((m) => m === "logout" || m === "authenticate");
+      const signInArgs = h.agy.spawns[0].args;
+      const signInSettings = JSON.parse(profilePayloads[0]!.split("\n")[0]!);
+      expect([
+        signInMethods,
+        h.agy.frames.find((f) => f.method === "authenticate")?.params.methodId,
+        signInArgs.some((a: string) => a.endsWith("-helper")),
+        signInArgs[signInArgs.indexOf("--app-data-dir") + 1],
+        signInSettings,
+        Boolean(screen.queryByRole("button", { name: /^Refresh models$/i })),
+        Boolean(screen.queryByRole("button", { name: /^Sign in again$/i })),
+        Boolean(screen.queryByRole("button", { name: /^Sign out$/i })),
+      ]).toEqual([
+        ["logout", "authenticate"],
+        "oauth-personal",
+        false,
+        "antigravity-acp",
+        { auth: { type: "oauth-personal" } },
+        true,
+        true,
+        true,
+      ]);
+
+      const framesBeforeRefresh = h.agy.frames.length;
+      fireEvent.click(screen.getByRole("button", { name: /^Refresh models$/i }));
+      await h.agy.waitForFrame((f) => f.method === "session/close" && h.agy.frames.indexOf(f) >= framesBeforeRefresh);
+      await flush(10);
+      const refreshFrames = h.agy.frames.slice(framesBeforeRefresh);
+      const refreshArgs = h.agy.spawns[1].args;
+      expect([
+        refreshFrames.filter((f) => f.method === "logout").length,
+        refreshFrames.filter((f) => f.method === "authenticate").map((f) => f.params.methodId),
+        refreshArgs.some((a: string) => a.endsWith("-helper")),
+        /^disposable\/[0-9a-f-]{36}$/.test(refreshArgs[refreshArgs.indexOf("--app-data-dir") + 1] ?? ""),
+      ]).toEqual([0, ["oauth-personal"], true, true]);
+    });
+    cleanup(); localStorage.clear();
+
+    seedSignedIn(localStorage, { method: "oauth-business", project: "ent-proj", location: "global" });
+    const switchPayloads: string[] = [];
+    await withHost(apply, {
+      commandHandlers: {
+        profile: async (input) => {
+          if (input) switchPayloads.push(input);
+          return "/home/tester/.local/state/buzz-antigravity\n";
+        },
+      },
+    }, async (h) => {
+      await h.type.provider.check();
+      render(React.createElement(h.type.provider.DialogBody, { onClose: () => {} }));
+      fireEvent.change(screen.getByRole("combobox", { name: /sign-in method|method/i }), { target: { value: "oauth-personal" } });
+      fireEvent.click(screen.getByRole("button", { name: /^Sign in$/i }));
+      fireEvent.click(screen.getByRole("button", { name: /^Sign in$/i }));
+      await h.waitForProvider((s) => s.readiness === "ready");
+      await flush(10);
+      expect([
+        JSON.parse(h.store.get(AUTH_KEY) ?? "{}"),
+        JSON.parse(switchPayloads.at(-1)!.split("\n")[0]!),
+        h.agy.frames.map((f) => f.method).filter((m) => m === "logout" || m === "authenticate"),
+      ]).toEqual([
+        { method: "oauth-personal", project: "", location: "" },
+        { auth: { type: "oauth-personal" } },
+        ["logout", "authenticate"],
+      ]);
+    });
+    cleanup(); localStorage.clear();
+
+    localStorage.setItem(AUTH_KEY, JSON.stringify({ method: "oauth-personal", project: "stale-proj", location: "us-central1" }));
+    const reloadPayloads: string[] = [];
+    await withHost(apply, {
+      commandHandlers: {
+        profile: async (input) => {
+          if (input) reloadPayloads.push(input);
+          return "/home/tester/.local/state/buzz-antigravity\n";
+        },
+      },
+    }, async (h) => {
+      await h.type.provider.check();
+      expect([h.type.provider.snapshot().readiness, h.type.provider.snapshot().attentionDescription]).toEqual([
+        "attention",
+        "Sign in with Google account to use Antigravity.",
+      ]);
+      const turnRes = await h.runTurn("signed-out-google");
+      expect(turnRes.ok).toBe(false);
+      render(React.createElement(h.type.provider.DialogBody, { onClose: () => {} }));
+      fireEvent.click(screen.getByRole("button", { name: /^Sign in$/i }));
+      await h.waitForProvider((s) => s.readiness === "ready");
+      await flush(10);
+      expect([
+        JSON.parse(h.store.get(SIGNED_IN_KEY) ?? "{}"),
+        JSON.parse(reloadPayloads.at(-1)!.split("\n")[0]!),
+      ]).toEqual([
+        { method: "oauth-personal", project: "", location: "" },
+        { auth: { type: "oauth-personal" } },
+      ]);
+    });
+  });
+
+  it("handles browser re-auth logout transitions and strict version, authMethods, and logout capability gates", async () => {
+    seedSignedIn(localStorage, { method: "oauth-personal", project: "", location: "" });
+    let holdAuth: ReturnType<typeof gate<void>> | null = null;
+    let holdLogout: ReturnType<typeof gate<void>> | null = null;
+    let holdRemoveHit: ReturnType<typeof gate<void>> | null = null;
+    let holdRemove: ReturnType<typeof gate<string>> | null = null;
+    let logoutError: AnyRec | null = null;
+    let failRefreshAuth = false;
+    await withHost(apply, {
+      commandHandlers: {
+        "setup-folder": async (i?: string) => {
+          if (i === "new\n") return "/tmp/buzz-antigravity-setup-ReauthGate1\n";
+          if (i?.startsWith("remove\n") && holdRemove) {
+            holdRemoveHit?.resolve();
+            return await holdRemove.promise;
+          }
+          return "";
+        },
+      },
+      agyOptions: {
+        hold: true,
+        onFrame: (f: AnyRec, ctx: AnyRec) => {
+          if (f.method === "logout" && logoutError) {
+            ctx.emit({ id: f.id, error: logoutError });
+            return true;
+          }
+          if (f.method === "logout" && holdLogout) {
+            const g = holdLogout;
+            void g.promise.then(() => ctx.emit({ id: f.id, result: {} }));
+            return true;
+          }
+          if (f.method === "authenticate" && !ctx.spawn.agentCredential && failRefreshAuth) {
+            ctx.emit({ id: f.id, error: { code: -32000, message: "Session expired" } });
+            return true;
+          }
+          if (f.method === "authenticate" && !ctx.spawn.agentCredential && holdAuth) {
+            const g = holdAuth;
+            void g.promise.then(() => ctx.emit({ id: f.id, result: {} }));
+            return true;
+          }
+          return false;
+        },
+      },
+    }, async (h) => {
+      await h.type.provider.check();
+      let renewed = 0;
+      const stopRenew = h.type.credentialsRenewed(() => { renewed++; });
+      try {
+        const d1 = h.makeDelivery("turn-1", { channelId: "c1", root: "r1" });
+        const p1 = h.type.run(d1.delivery);
+        await h.agy.waitForPrompt(1);
+        const turnSpawn1 = h.agy.spawns.at(-1)!;
+
+        render(React.createElement(h.type.provider.DialogBody, { onClose: () => {} }));
+
+        logoutError = { code: -32000, message: "logout rejected" };
+        holdRemoveHit = gate<void>();
+        holdRemove = gate<string>();
+        fireEvent.click(screen.getByRole("button", { name: /^Sign in again$/i }));
+        fireEvent.click(screen.getByRole("button", { name: /^Sign in again$/i }));
+        await holdRemoveHit.promise;
+        fireEvent.click(screen.getByRole("button", { name: /^Cancel$/i }));
+        holdRemove.resolve("");
+        holdRemove = null;
+        holdRemoveHit = null;
+        await screen.findByRole("button", { name: /^Sign in again$/i });
+        expect([h.type.provider.snapshot().readiness, h.store.get(SIGNED_IN_KEY) !== null, turnSpawn1.killed]).toEqual(["ready", true, 0]);
+
+        fireEvent.click(screen.getByRole("button", { name: /^Sign in again$/i }));
+        fireEvent.click(screen.getByRole("button", { name: /^Sign in again$/i }));
+        await waitForDom(() => /Google sign-in failed/i.test(document.body.textContent ?? ""));
+        expect([h.type.provider.snapshot().readiness, h.store.get(SIGNED_IN_KEY) !== null, turnSpawn1.killed]).toEqual(["ready", true, 0]);
+        logoutError = null;
+
+        const authStart = h.agy.frames.length;
+        holdAuth = gate<void>();
+        fireEvent.click(screen.getByRole("button", { name: /^Retry sign-in$/i }));
+        fireEvent.click(screen.getByRole("button", { name: /^Retry sign-in$/i }));
+        await h.agy.waitForFrame((f) => f.method === "authenticate" && h.agy.frames.indexOf(f) >= authStart);
+        await p1;
+        expect([(await d1.done()).stopped, h.type.provider.snapshot().readiness, h.store.get(SIGNED_IN_KEY)]).toEqual([true, "attention", null]);
+        fireEvent.click(screen.getByRole("button", { name: /^Cancel$/i }));
+        await flush(15);
+        expect([h.type.provider.snapshot().readiness, renewed]).toEqual(["attention", 0]);
+        holdAuth.resolve();
+        holdAuth = null;
+
+        fireEvent.click(screen.getByRole("button", { name: /^Sign in$/i }));
+        await h.waitForProvider((s) => s.readiness === "ready");
+        await flush(15);
+        expect(renewed).toBe(1);
+
+        const d2 = h.makeDelivery("turn-2", { channelId: "c2", root: "r2" });
+        const p2 = h.type.run(d2.delivery);
+        await h.agy.waitForPrompt(2);
+
+        const logoutStart = h.agy.frames.length;
+        holdLogout = gate<void>();
+        fireEvent.click(screen.getByRole("button", { name: /^Sign in again$/i }));
+        fireEvent.click(screen.getByRole("button", { name: /^Sign in again$/i }));
+        await h.agy.waitForFrame((f) => f.method === "logout" && h.agy.frames.indexOf(f) >= logoutStart);
+        fireEvent.click(screen.getByRole("button", { name: /^Cancel$/i }));
+        await p2;
+        await flush(15);
+        expect([(await d2.done()).stopped, h.type.provider.snapshot().readiness, h.store.get(SIGNED_IN_KEY), renewed]).toEqual([true, "attention", null, 1]);
+        holdLogout.resolve();
+        holdLogout = null;
+
+        fireEvent.click(screen.getByRole("button", { name: /^Sign in$/i }));
+        await h.waitForProvider((s) => s.readiness === "ready");
+        await flush(15);
+        expect(renewed).toBe(2);
+
+        const d3 = h.makeDelivery("turn-3", { channelId: "c3", root: "r3" });
+        const p3 = h.type.run(d3.delivery);
+        await h.agy.waitForPrompt(3);
+        failRefreshAuth = true;
+        fireEvent.click(screen.getByRole("button", { name: /^Refresh models$/i }));
+        await p3;
+        await flush(15);
+        expect([(await d3.done()).ok, h.type.provider.snapshot().readiness, h.store.get(SIGNED_IN_KEY), renewed]).toEqual([false, "attention", null, 2]);
+        failRefreshAuth = false;
+      } finally { stopRenew(); }
+    });
+    cleanup(); localStorage.clear();
+
+    for (const gateCase of [
+      { agyOptions: { authMethods: [{ id: "gemini-api-key" }, { id: "agent-platform" }] }, match: /doesn't advertise Google account sign-in/i },
+      { agyOptions: { authMethods: undefined }, match: /doesn't advertise Google account sign-in/i },
+      { agyOptions: { authMethods: "oauth-personal" }, match: /doesn't advertise Google account sign-in/i },
+      { agyOptions: { serverVersion: "1.5.27" }, match: /requires Antigravity 1\.5\.28 or later/i },
+    ]) {
+      await withHost(apply, { agyOptions: gateCase.agyOptions }, async (h) => {
+        await h.type.provider.check();
+        render(React.createElement(h.type.provider.DialogBody, { onClose: () => {} }));
+        fireEvent.change(screen.getByRole("combobox", { name: /sign-in method|method/i }), { target: { value: "oauth-personal" } });
+        fireEvent.click(screen.getByRole("button", { name: /^Sign in$/i }));
+        await waitForDom(() => gateCase.match.test(document.body.textContent ?? ""));
+        expect(h.agy.frames.filter((f) => f.method === "logout" || f.method === "authenticate")).toHaveLength(0);
+      });
+      cleanup(); localStorage.clear();
+
+      seedSignedIn(localStorage, { method: "oauth-personal", project: "", location: "" });
+      await withHost(apply, { agyOptions: gateCase.agyOptions }, async (h) => {
+        await h.type.provider.check();
+        const res = await h.runTurn("gated-personal"), out = h.replies.join("\n") + (res.error ?? "");
+        expect([
+          res.ok,
+          gateCase.match.test(out),
+          out.includes("buzz://settings"),
+          h.agy.frames.filter((f) => f.method === "logout" || f.method === "authenticate").length,
+        ]).toEqual([false, true, true, 0]);
+
+        render(React.createElement(h.type.provider.DialogBody, { onClose: () => {} }));
+        fireEvent.click(screen.getByRole("button", { name: /^Sign out$/i }));
+        fireEvent.click(screen.getByRole("button", { name: /^Sign out$/i }));
+        await waitForDom(() => gateCase.match.test(document.body.textContent ?? ""));
+        expect([
+          h.agy.frames.filter((f) => f.method === "logout" || f.method === "authenticate").length,
+          h.store.get(SIGNED_IN_KEY) !== null,
+        ]).toEqual([0, true]);
+
+        const outRes = await h.runTurn("/logout", { senderPubkey: "owner-pubkey" });
+        const logoutReply = h.replies.at(-1) ?? "";
+        expect([
+          outRes.ok,
+          gateCase.match.test(logoutReply),
+          logoutReply.includes("buzz://settings"),
+          h.agy.frames.filter((f) => f.method === "logout" || f.method === "authenticate").length,
+          h.store.get(SIGNED_IN_KEY) !== null,
+        ]).toEqual([false, true, true, 0, true]);
+      });
+      cleanup(); localStorage.clear();
+    }
+
+    await withHost(apply, { agyOptions: { authMethods: undefined } }, async (h) => {
+      await h.type.provider.check();
+      render(React.createElement(h.type.provider.DialogBody, { onClose: () => {} }));
+      fireEvent.change(screen.getByRole("combobox", { name: /sign-in method|method/i }), { target: { value: "oauth-business" } });
+      fireEvent.change(screen.getByLabelText(/project/i), { target: { value: "ent-proj" } });
+      fireEvent.change(screen.getByLabelText(/location/i), { target: { value: "global" } });
+      fireEvent.click(screen.getByRole("button", { name: /^Sign in$/i }));
+      await waitForDom(() => /compatible Gemini Enterprise sign-in method/i.test(document.body.textContent ?? ""));
+      expect(h.agy.frames.filter((f) => f.method === "logout" || f.method === "authenticate")).toHaveLength(0);
+    });
+    cleanup(); localStorage.clear();
+
+    seedSignedIn(localStorage, { method: "oauth-personal", project: "", location: "" });
+    await withHost(apply, { agyOptions: { supportsLogout: false } }, async (h) => {
+      await h.type.provider.check();
+      render(React.createElement(h.type.provider.DialogBody, { onClose: () => {} }));
+      fireEvent.click(screen.getByRole("button", { name: /^Refresh models$/i }));
+      await h.agy.waitForFrame((f) => f.method === "session/close");
+      const signInAgainBtn = await screen.findByRole("button", { name: /^Sign in again$/i });
+      expect([
+        h.agy.frames.filter((f) => f.method === "logout").length,
+        h.agy.frames.filter((f) => f.method === "authenticate").map((f) => f.params.methodId),
+      ]).toEqual([0, ["oauth-personal"]]);
+
+      const beforeSignInAgain = h.agy.frames.length;
+      fireEvent.click(signInAgainBtn);
+      fireEvent.click(screen.getByRole("button", { name: /^Sign in again$/i }));
+      await waitForDom(() => /doesn't support sign-out/i.test(document.body.textContent ?? ""));
+      const afterFrames = h.agy.frames.slice(beforeSignInAgain);
+      expect([
+        afterFrames.filter((f) => f.method === "logout" || f.method === "authenticate").length,
+        h.type.provider.snapshot().readiness,
+        h.store.get(SIGNED_IN_KEY) !== null,
+      ]).toEqual([0, "ready", true]);
+    });
+    cleanup(); localStorage.clear();
+
+    await withHost(apply, { agyOptions: { supportsLogout: false } }, async (h) => {
+      await h.type.provider.check();
+      render(React.createElement(h.type.provider.DialogBody, { onClose: () => {} }));
+      fireEvent.change(screen.getByRole("combobox", { name: /sign-in method|method/i }), { target: { value: "oauth-personal" } });
+      fireEvent.click(screen.getByRole("button", { name: /^Sign in$/i }));
+      await waitForDom(() => /doesn't support sign-out/i.test(document.body.textContent ?? ""));
+      expect(h.agy.frames.filter((f) => f.method === "logout" || f.method === "authenticate")).toHaveLength(0);
+    });
+    cleanup(); localStorage.clear();
+
+    for (const via of ["settings", "chat"] as const) {
+      seedSignedIn(localStorage, { method: "oauth-personal", project: "", location: "" });
+      await withHost(apply, {
+        agyOptions: {
+          onFrame: (f: AnyRec, ctx: AnyRec) => {
+            if (f.method === "logout") {
+              ctx.exit(1);
+              return true;
+            }
+            return false;
+          },
+        },
+      }, async (h) => {
+        await h.type.provider.check();
+        let signOutFailed = false;
+        if (via === "settings") {
+          render(React.createElement(h.type.provider.DialogBody, { onClose: () => {} }));
+          fireEvent.click(screen.getByRole("button", { name: /^Sign out$/i }));
+          fireEvent.click(screen.getByRole("button", { name: /^Sign out$/i }));
+          await waitForDom(() => /sign-out failed/i.test(document.body.textContent ?? ""));
+          signOutFailed = true;
+        } else {
+          signOutFailed = !(await h.runTurn("/logout", { senderPubkey: "owner-pubkey" })).ok;
+        }
+        const framesAfterSignOut = h.agy.frames.length;
+        const peerRes = await h.runTurn("peer-after-uncertain-logout", { senderPubkey: "peer-pubkey" });
+        expect([
+          signOutFailed,
+          h.type.provider.snapshot().readiness,
+          h.store.get(SIGNED_IN_KEY),
+          peerRes.ok,
+          peerRes.signedOut,
+          h.agy.frames.length - framesAfterSignOut,
+        ]).toEqual([true, "attention", null, false, true, 0]);
+      });
+      cleanup(); localStorage.clear();
+    }
+  });
+
+  it("keeps Google verification URLs local to Antigravity settings across sign-in, refresh, and live turns", async () => {
+    const validUrl = "https://accounts.google.com/v3/signin/continue?sarp=1&Email=owner@example.com&token=secret-tok";
+    const validationPayload = (url: string, code = -32603) => ({
+      code,
+      message: code === -32000 ? "Authentication required" : "Internal error",
+      data: {
+        error: {
+          code: 403,
+          status: "PERMISSION_DENIED",
+          message: "Verification required",
+          details: [{
+            "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+            domain: "cloudcode-pa.googleapis.com",
+            reason: "VALIDATION_REQUIRED",
+            metadata: { validation_url: url },
+          }],
+        },
+      },
+    });
+
+    await withHost(apply, { agyOptions: { authError: validationPayload(validUrl) } }, async (h) => {
+      await h.type.provider.check();
+      render(React.createElement(h.type.provider.DialogBody, { onClose: () => {} }));
+      fireEvent.change(screen.getByRole("combobox", { name: /sign-in method|method/i }), { target: { value: "oauth-personal" } });
+      fireEvent.click(screen.getByRole("button", { name: /^Sign in$/i }));
+      const alertEl = await screen.findByRole("alert");
+      const anchor = alertEl.querySelector("a");
+      expect([
+        alertEl.textContent,
+        anchor?.textContent,
+        anchor?.getAttribute("href"),
+      ]).toEqual([
+        "Verify your Google account, then try again.",
+        "Verify your Google account",
+        validUrl,
+      ]);
+      fireEvent.change(screen.getByRole("combobox", { name: /sign-in method|method/i }), { target: { value: "gemini-api-key" } });
+      expect(screen.queryByRole("alert")).toBeNull();
+    });
+    cleanup(); localStorage.clear();
+
+    for (const [url, expectedHref] of [
+      [validUrl, validUrl],
+      ["https://evil.example/signin/continue?x=1", null],
+    ] as const) {
+      seedSignedIn(localStorage, { method: "oauth-personal", project: "", location: "" });
+      await withHost(apply, { agyOptions: { authError: validationPayload(url, -32000) } }, async (h) => {
+        await h.type.provider.check();
+        render(React.createElement(h.type.provider.DialogBody, { onClose: () => {} }));
+        fireEvent.click(screen.getByRole("button", { name: /^Refresh models$/i }));
+        const alertEl = await screen.findByRole("alert");
+        expect([
+          alertEl.textContent,
+          alertEl.querySelector("a")?.getAttribute("href") ?? null,
+          h.type.provider.snapshot().readiness,
+          h.store.get(SIGNED_IN_KEY) !== null,
+        ]).toEqual([
+          "Verify your Google account, then try again.",
+          expectedHref,
+          "ready",
+          true,
+        ]);
+        h.agy.state.authError = undefined;
+        expect((await h.runTurn("clears-refresh-challenge", { senderPubkey: "peer-pubkey" })).ok).toBe(true);
+        await waitForDom(() => screen.queryByRole("alert") === null);
+      });
+      cleanup(); localStorage.clear();
+    }
+
+    seedSignedIn(localStorage, { method: "oauth-personal", project: "", location: "" });
+    let phase = "refresh-transient";
+    let authCalls = 0;
+    await withHost(apply, {
+      agyOptions: {
+        onFrame: (f: AnyRec, ctx: AnyRec) => {
+          if (phase === "refresh-transient" && f.method === "session/new") {
+            ctx.emit({ id: f.id, error: { code: -32603, message: "transient network error" } });
+            return true;
+          }
+          if (phase === "reauth-challenge" && f.method === "session/new") {
+            ctx.emit({ id: f.id, error: { code: -32000, message: "Session expired" } });
+            return true;
+          }
+          if (phase === "reauth-challenge" && f.method === "authenticate") {
+            authCalls++;
+            if (authCalls === 2) {
+              ctx.emit({ id: f.id, error: validationPayload(validUrl, -32000) });
+              return true;
+            }
+          }
+          if (phase === "resume-challenge" && f.method === "session/resume") {
+            ctx.emit({ id: f.id, error: validationPayload(validUrl, -32000) });
+            return true;
+          }
+          if (phase === "overlap-challenge" && f.method === "session/prompt" && JSON.stringify(f.params).includes("chat-b-challenge")) {
+            ctx.emit({ id: f.id, error: validationPayload(validUrl, -32000) });
+            return true;
+          }
+          return false;
+        },
+      },
+    }, async (h) => {
+      await h.type.provider.check();
+      render(React.createElement(h.type.provider.DialogBody, { onClose: () => {} }));
+
+      fireEvent.click(screen.getByRole("button", { name: /^Refresh models$/i }));
+      await waitForDom(() => /Could not refresh Antigravity models/i.test(document.body.textContent ?? ""));
+
+      phase = "reauth-challenge";
+      const r1 = await h.runTurn("peer-turn-reauth", { senderPubkey: "peer-pubkey" });
+      const reply1 = h.replies.at(-1) ?? "";
+      const link1 = await screen.findByRole("link", { name: /^Verify your Google account$/i });
+      expect([
+        r1.ok,
+        h.type.provider.snapshot().readiness,
+        h.store.get(SIGNED_IN_KEY) !== null,
+        /Verify your Google account in \[Antigravity settings\]\(buzz:\/\/settings/.test(reply1),
+        /accounts\.google\.com|owner@example\.com|secret-tok/.test(reply1),
+        link1.getAttribute("href"),
+      ]).toEqual([false, "ready", true, true, false, validUrl]);
+
+      phase = "ok";
+      const r2 = await h.runTurn("turn-recovers", { senderPubkey: "peer-pubkey" });
+      await waitForDom(() => screen.queryByRole("link", { name: /^Verify your Google account$/i }) === null);
+      expect(r2.ok).toBe(true);
+
+      fireEvent.click(screen.getByRole("button", { name: /^Retry sign-in$/i }));
+      fireEvent.click(screen.getByRole("button", { name: /^Retry sign-in$/i }));
+      await screen.findByRole("button", { name: /^Refresh models$/i });
+      expect(screen.queryByRole("alert")).toBeNull();
+      await flush(15);
+
+      phase = "resume-challenge";
+      const authBeforeResume = h.agy.frames.filter((f) => f.method === "authenticate").length;
+      const r3 = await h.runTurn("peer-turn-resume", { senderPubkey: "peer-pubkey" });
+      const reply3 = h.replies.at(-1) ?? "";
+      const alert3 = await screen.findByRole("alert");
+      expect([
+        r3.ok,
+        h.type.provider.snapshot().readiness,
+        h.type.sessions.list("owner/agent").length,
+        h.agy.frames.filter((f) => f.method === "session/resume").length,
+        h.agy.frames.filter((f) => f.method === "authenticate").length,
+        /Verify your Google account in \[Antigravity settings\]\(buzz:\/\/settings/.test(reply3),
+        /accounts\.google\.com|owner@example\.com|secret-tok/.test(reply3),
+        alert3.querySelector("a")?.getAttribute("href"),
+      ]).toEqual([false, "ready", 1, 1, authBeforeResume + 1, true, false, validUrl]);
+
+      phase = "ok";
+      expect((await h.runTurn("turn-recovers-again", { senderPubkey: "peer-pubkey" })).ok).toBe(true);
+      await waitForDom(() => screen.queryByRole("alert") === null);
+
+      h.agy.state.hold = true;
+      const promptCountBefore = h.agy.promptFrames.length;
+      const dA = h.makeDelivery("chat-a-held", { channelId: "c-a", root: "r-a", senderPubkey: "peer-pubkey" });
+      const pA = h.type.run(dA.delivery);
+      await h.agy.waitForPrompt(promptCountBefore + 1);
+      const spawnA = h.agy.spawns.at(-1)!;
+
+      phase = "overlap-challenge";
+      const rB = await h.runTurn("chat-b-challenge", { channelId: "c-b", root: "r-b", senderPubkey: "peer-pubkey" });
+      const linkB = await screen.findByRole("link", { name: /^Verify your Google account$/i });
+      expect([rB.ok, linkB.getAttribute("href"), h.type.provider.snapshot().readiness]).toEqual([false, validUrl, "ready"]);
+
+      spawnA.releaseNextPrompt({ stopReason: "end_turn" });
+      await pA;
+      expect((await dA.done()).ok).toBe(true);
+      await flush(10);
+      expect([
+        screen.queryByRole("link", { name: /^Verify your Google account$/i })?.getAttribute("href"),
+        h.type.provider.snapshot().readiness,
+      ]).toEqual([validUrl, "ready"]);
+
+      phase = "ok";
+      h.agy.state.hold = false;
+      expect((await h.runTurn("chat-b-recovers", { channelId: "c-b", root: "r-b", senderPubkey: "peer-pubkey" })).ok).toBe(true);
+      await waitForDom(() => screen.queryByRole("alert") === null);
+    });
+    cleanup(); localStorage.clear();
+
+    seedSignedIn(localStorage, { method: "oauth-personal", project: "", location: "" });
+    const clock = useFakeClock();
+    type Ctx = Parameters<typeof apply>[0];
+    let wakeHit = gate<string>();
+    const withWake = (ctx: Ctx) => apply({
+      ...ctx,
+      agents: { ...ctx.agents, supportsGuardedWake: true, wake: async (_m: string, p: AnyRec) => (wakeHit.resolve(p.text), { status: "delivered" }) },
+    } as unknown as Ctx);
+    try {
+      let localPhase = "ok";
+      await withHost(withWake, {
+        agyOptions: {
+          onFrame: (f: AnyRec, ctx: AnyRec) => {
+            if (f.method !== "session/prompt") return false;
+            const raw = JSON.stringify(f.params);
+            if (localPhase === "challenge" && raw.includes("fail-verify")) {
+              ctx.emit({ id: f.id, error: validationPayload(validUrl, -32000) });
+              return true;
+            }
+            if (raw.includes("/help")) {
+              upd(ctx, f.params.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Available commands" } });
+              endTurn(ctx, f);
+              return true;
+            }
+            return false;
+          },
+        },
+      }, async (h) => {
+        await h.type.provider.check();
+        render(React.createElement(h.type.provider.DialogBody, { onClose: () => {} }));
+
+        expect((await h.runTurn("park-warm", { channelId: "c-parked", root: "r-p", senderPubkey: "peer-pubkey" })).ok).toBe(true);
+        const parkedSpawn = h.agy.spawns[0], parkedSid = [...h.agy.sessions.keys()][0];
+
+        localPhase = "challenge";
+        const failedVerify = await h.runTurn("fail-verify", { channelId: "c-fail", root: "r-f", senderPubkey: "peer-pubkey" });
+        await waitForDom(() => screen.queryByRole("link", { name: /^Verify your Google account$/i }));
+        expect([
+          failedVerify.ok,
+          screen.queryByRole("link", { name: /^Verify your Google account$/i })?.getAttribute("href"),
+          h.type.provider.snapshot().readiness,
+        ]).toEqual([false, validUrl, "ready"]);
+
+        const promptsBeforeWake = h.agy.promptFrames.length;
+        wakeHit = gate<string>();
+        upd(parkedSpawn, parkedSid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "parked reply" } });
+        upd(parkedSpawn, parkedSid, { sessionUpdate: "usage_update", used: 100, size: 1000 });
+        const dw = h.makeDelivery("w", { channelId: "c-parked", root: "r-p", trigger: { type: "plugin", plugin: "com.squareup.antigravity", text: await wakeHit.promise } });
+        const wp = h.type.run(dw.delivery);
+        await flush(10);
+        await clock.advance(5_000);
+        await wp;
+        expect([
+          (await dw.done()).ok,
+          h.agy.promptFrames.length,
+          screen.queryByRole("link", { name: /^Verify your Google account$/i })?.getAttribute("href"),
+          h.type.provider.snapshot().readiness,
+        ]).toEqual([true, promptsBeforeWake, validUrl, "ready"]);
+
+        const helpRes = await h.runTurn("/help", { channelId: "c-parked", root: "r-p", senderPubkey: "peer-pubkey" });
+        await flush(10);
+        expect([
+          helpRes.ok,
+          screen.queryByRole("link", { name: /^Verify your Google account$/i })?.getAttribute("href"),
+          h.type.provider.snapshot().readiness,
+        ]).toEqual([true, validUrl, "ready"]);
+
+        localPhase = "ok";
+        expect((await h.runTurn("provider-recovers", { channelId: "c-fail", root: "r-f", senderPubkey: "peer-pubkey" })).ok).toBe(true);
+        await waitForDom(() => screen.queryByRole("alert") === null);
+      });
+    } finally { clock.restore(); cleanup(); localStorage.clear(); }
   });
 });

@@ -42,7 +42,7 @@ const installButton = (d) => button(d, copy.provider.installLabel);
 const signIn = (d) => button(d, action.signIn);
 const connect = (d) => button(d, action.connect);
 const cancel = (d) => button(d, action.cancel);
-const signedOut = (id) => signInStatus.signedOut(label[id], id === "oauth-business");
+const signedOut = (id) => signInStatus.signedOut(label[id], id === "oauth-personal" || id === "oauth-business");
 
 const missingInstall = `${copy.provider.installLabel}, attention`;
 const signedOutOpening = `${copy.provider.signInLabel}, attention`;
@@ -179,22 +179,30 @@ export default [
   providerMenu("account-method-menu", signedOutOpening, async (page) => {
     const opts = page.getByRole("listbox").getByRole("option");
     await opts.first().waitFor();
-    assert.deepEqual(await opts.allInnerTexts(), ["oauth-business", "gemini-api-key", "agent-platform"].map((id) => label[id]));
+    assert.deepEqual(await opts.allInnerTexts(), ["oauth-personal", "oauth-business", "gemini-api-key", "agent-platform"].map((id) => label[id]));
   }),
+  provider("account-signed-out-google", signedOutOpening, async (d) => { await text(d, signedOut("oauth-personal")); await text(method(d), label["oauth-personal"]); await signIn(d).waitFor(); assert.equal(await project(d).count(), 0); }, sections),
   provider("account-signed-out-api-key", signedOutOpening, async (d) => { await text(d, signedOut("gemini-api-key")); await text(method(d), label["gemini-api-key"]); await connect(d).waitFor(); assert.equal(await project(d).count(), 0); }, sections),
   provider("account-signed-out-platform", signedOutOpening, async (d) => { await text(d, signedOut("agent-platform")); await text(method(d), label["agent-platform"]); assert.equal(await project(d).inputValue(), "lantern-demo"); assert.equal(await gcpLocation(d).inputValue(), "us-central1"); await connect(d).waitFor(); }, sections),
   provider("account-signed-out-enterprise", signedOutOpening, async (d) => { await text(d, signedOut("oauth-business")); assert.equal(await project(d).inputValue(), "lantern-demo"); await signIn(d).waitFor(); }, sections),
   provider("account-platform-needs-project", signedOutOpening, async (d) => { await connect(d).click(); await failsWith(d, copy.signIn.issue.platform, action.retryConnect); assert.equal(await project(d).getAttribute("aria-invalid"), "true"); assert.equal(await gcpLocation(d).getAttribute("aria-invalid"), "true"); }, sections),
   provider("account-enterprise-needs-project", signedOutOpening, async (d) => { await signIn(d).click(); await failsWith(d, copy.signIn.issue.enterprise, action.retrySignIn); }, sections),
   provider("account-browser", signedOutOpening, async (d) => { await signIn(d).click(); await text(d, signInStatus.browser); await cancel(d).waitFor(); assert.equal(await project(d).isDisabled(), true); }, sections),
+  provider("account-browser-google", signedOutOpening, async (d) => { await signIn(d).click(); await text(d, signInStatus.browser); await cancel(d).waitFor(); assert.equal(await project(d).count(), 0); }, sections),
   provider("account-verifying", signedOutOpening, async (d) => { await connect(d).click(); await text(d, signInStatus.verifying); await cancel(d).waitFor(); }, sections),
   provider("account-refreshing", signedInOpening, async (d) => { await button(d, action.refresh).click(); await text(d, signInStatus.verifying); await cancel(d).waitFor(); }, sections),
   connectFails("account-api-key-missing", copy.error.apiKeyMissing),
   connectFails("account-shell-read-failed", copy.error.apiKeyShellFailed),
   connectFails("account-credentials-rejected", copy.signIn.failure.credentialsRejected),
+  provider("account-verification-required", signedOutOpening, async (d) => {
+    await signIn(d).click();
+    await failsWith(d, `${copy.signIn.failure.verificationLabel}${copy.signIn.failure.verificationSuffix}`, action.retrySignIn);
+    assert.equal(await d.getByRole("link", { name: copy.signIn.failure.verificationLabel, exact: true }).getAttribute("href"), "https://accounts.google.com/signin/continue?sarp=1&scc=1");
+  }, sections),
   connectFails("account-no-models", copy.signIn.noModels),
   connectFails("account-profile-failed", copy.error.profileFailed),
   provider("account-signed-in", signedInOpening, async (d) => { await text(d, signInStatus.signedIn(label["gemini-api-key"])); await button(d, action.refresh).waitFor(); await button(d, action.signOut).waitFor(); assert.equal(await connect(d).count() + (await signIn(d).count()) + (await button(d, action.signInAgain).count()), 0); }, sections),
+  provider("account-signed-in-google", signedInOpening, async (d) => { await text(d, signInStatus.signedIn(label["oauth-personal"])); await button(d, action.refresh).waitFor(); await button(d, action.signInAgain).waitFor(); await button(d, action.signOut).waitFor(); assert.equal(await project(d).count(), 0); }, sections),
   provider("account-signed-in-enterprise", signedInOpening, async (d) => { await text(d, signInStatus.signedIn(label["oauth-business"])); await button(d, action.refresh).waitFor(); await button(d, action.signInAgain).waitFor(); await button(d, action.signOut).waitFor(); }, sections),
   provider("account-signed-in-platform", signedInOpening, async (d) => { await text(d, signInStatus.signedIn(label["agent-platform"])); assert.equal(await project(d).inputValue(), "lantern-demo"); await button(d, action.signOut).waitFor(); }, sections),
   provider("account-long-project", signedInOpening, async (d) => { assert.equal(await project(d).inputValue(), longProject); await text(d, signInStatus.signedIn(label["agent-platform"])); }, sections),
@@ -300,5 +308,5 @@ export default [
   activity("activity-reloaded", (f) => text(f, "Status unknown"), { target: showing("Status unknown") }),
   activity("activity-missing", async (p) => { await text(p, noSessionHere); await p.getByText("Earlier Lantern checklist").first().waitFor({ state: "visible" }); assert.equal(await p.getByRole("article").count(), 0); }, { open: activityFromMessage, transcript: false, target: showing(noSessionHere) }),
   threadState("thread-reply", reply),
-  threadState("thread-sign-in-required", copy.error.signInRequiredLink(signInLink), (p) => p.getByText(copy.provider.signInLabel, { exact: true })),
+  threadState("thread-sign-in-required", copy.error.withSettingsLink(copy.error.signInRequired, signInLink), (p) => p.getByText(copy.provider.signInLabel, { exact: true })),
 ].map((state) => ({ ...state, setup: async (ctx) => { ctx.page.setDefaultTimeout(actionTimeout); await state.setup(ctx); } }));

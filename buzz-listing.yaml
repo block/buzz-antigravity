@@ -5,11 +5,13 @@ description: |
   `agy acp` process (Antigravity CLI 1.5.1+, Buzz 1.0.22+).
 
   - **Shared sign-in:** Sign in once per computer in **Settings** → **Agent
-    setup** → **Antigravity** (or click **Sign in…** over **Create**). Defaults
-    to **Gemini API key** (read from your login shell, never stored by Buzz),
-    with **Gemini Enterprise** (GCP project and location, browser sign-in with
-    in-place **Sign in again**) and **Agent Platform** (Vertex AI with
-    Application Default Credentials). Consumer Google account sign-in is omitted.
+    setup** → **Antigravity** (or click **Sign in…** over **Create**). Supports
+    **Google account** (consumer Gemini plans including AI Pro/Ultra and Google
+    Workspace via browser sign-in with in-place **Sign in again**; requires
+    `agy` 1.5.28+), **Gemini Enterprise** (GCP project and location, browser
+    sign-in with **Sign in again**), **Gemini API key** (default; read from your
+    login shell, never stored by Buzz), and **Agent Platform** (Vertex AI with
+    Application Default Credentials).
   - **Built-in install:** If `agy` is missing or outdated, **Install
     Antigravity** fetches Google's latest release for your machine, checks its
     SHA-512 checksum, and installs to `~/.local/bin` (no `curl | bash`).
@@ -42,7 +44,7 @@ setup:
   - title: Get a Gemini API key
     detail: "The default sign-in reads `GEMINI_API_KEY` from your login shell. [Generate a Gemini API key](https://ai.google.dev/gemini-api/docs/api-key), then export it in your shell profile."
   - title: Sign in to Antigravity
-    detail: "Open **Settings** → **Agent setup** → **Antigravity**, choose **Gemini API key** (reads `GEMINI_API_KEY` from your login shell), **Gemini Enterprise**, or **Agent Platform (Vertex AI)**, and connect."
+    detail: "Open **Settings** → **Agent setup** → **Antigravity**, choose **Google account**, **Gemini Enterprise**, **Gemini API key** (reads `GEMINI_API_KEY` from your login shell), or **Agent Platform (Vertex AI)**, and sign in or connect."
   - title: Create an Antigravity agent
     detail: "Choose **New agent**, pick **Antigravity** as the **Harness**, select a model and thinking level, and mention it in any conversation."
 links:

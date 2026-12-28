@@ -2,7 +2,7 @@ import type { Host } from "@buzz/author";
 import { allow, withSignal } from "./config";
 import { copy } from "./copy";
 import type { AgentIdentity, Json } from "./host";
-import { AUTH_GRANT_RE, classifyProcessExit, createLineRedactor, isDiskFullText, safeAuthReason } from "./provider-error";
+import { AUTH_GRANT_RE, classifyProcessExit, createLineRedactor, isDiskFullText, isLicenseDeniedText, safeAuthReason, verificationUrl } from "./provider-error";
 export { AUTH_GRANT_RE };
 
 export type Spawn = NonNullable<Host["spawn"]>;
@@ -24,6 +24,9 @@ export class SignInRequired extends AgyError {
     super(clean ? `${copy.error.signInRequired} ${clean}` : copy.error.signInRequired);
     this.detail = clean;
   }
+}
+export class AccountVerificationRequired extends AgyError {
+  constructor(readonly url?: string) { super(copy.error.accountVerification); }
 }
 export class ModelUnavailableError extends AgyError {
   constructor(readonly model: string, message: string = copy.error.settingNotOffered) { super(message); }
@@ -74,8 +77,17 @@ export function acpErrorText(error: AcpError): string {
   return parts.join("\n");
 }
 export const isNoBrowserError = (e: unknown) => e instanceof AcpError && e.code === -32603 && e.detail.startsWith("No browser is available here");
+export function verificationChallenge(error: unknown): AccountVerificationRequired | undefined {
+  if (error instanceof AccountVerificationRequired) return error;
+  if (!(error instanceof AcpError)) return;
+  const text = acpErrorText(error);
+  if (!text || isDiskFullText(text) || isMcpInitFailure(error) || isLicenseDeniedText(text)) return;
+  const ver = verificationUrl(text);
+  if (ver) return new AccountVerificationRequired(ver.url);
+}
 export const isSignInRequired = (e: unknown) =>
-  e instanceof SignInRequired || isNoBrowserError(e) || e instanceof AcpError && (e.code === -32000 || AUTH_GRANT_RE.test(acpErrorText(e)));
+  e instanceof SignInRequired || isNoBrowserError(e) ||
+  e instanceof AcpError && e.method !== "logout" && !verificationChallenge(e) && (e.code === -32000 || AUTH_GRANT_RE.test(acpErrorText(e)));
 export const isDiskFullError = (e: unknown) =>
   e instanceof DiskFullError
   || (e instanceof ProcessExited ? !!classifyProcessExit(e.code, e.stderr)
@@ -107,6 +119,8 @@ export function signInDetail(error: unknown) {
   return "";
 }
 export function authFailure(error: unknown) {
+  const verification = verificationChallenge(error);
+  if (verification) return verification;
   if (isSignInRequired(error)) return error instanceof SignInRequired ? error : new SignInRequired(error instanceof AcpError ? acpErrorText(error) : undefined);
   if (!(error instanceof AcpError)) return error;
   if (error.code === -32602) return new AgyError(copy.error.credentialsRejected);

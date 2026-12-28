@@ -18,18 +18,16 @@ function thirdPartyUsageLimit(reset, now = Date.now()) {
 	const time = formatResetTime(reset, now);
 	return "Third-party model quota reached. Try again " + (time ? "after " + time : "later") + ", or switch to a Gemini model in the agent's Settings.";
 }
-function verificationMessage(url) {
-	const label = "Verify your Google account";
-	const safe = url?.replace(/[()<>]/g, (char) => "%" + char.charCodeAt(0).toString(16).toUpperCase());
-	return (safe ? "[" + label + "](" + safe + ")" : label) + ", then try again.";
-}
 function settingsLink(message, link) {
 	if (!link) return message;
 	const destination = "[Antigravity settings](" + link + ")";
 	const signInLinked = "[Sign in to Antigravity](" + link + ") in Settings to continue.";
 	switch (message) {
 		case copy.error.signInRequired: return signInLinked;
+		case copy.error.accountVerification: return message.replace("Antigravity settings", destination);
 		case copy.error.credentialsRejected:
+		case copy.error.googleAuthOutdated:
+		case copy.error.googleAuthUnsupported:
 		case copy.error.enterpriseAuthUnsupported:
 		case copy.error.licenseDenied:
 		case copy.error.authFailed: return message.replace("Antigravity settings.", destination + ".");
@@ -137,13 +135,14 @@ var copy = {
 	signIn: {
 		title: "Sign in",
 		method: "Sign-in method",
-		description: "API keys and Agent Platform bill for usage.",
+		description: "Google account and Gemini Enterprise use your existing plan. API keys and Agent Platform bill for usage.",
 		keyGuide: {
 			prompt: "No key yet?",
 			link: "Generate a Gemini API key",
 			url: "https://ai.google.dev/gemini-api/docs/api-key"
 		},
 		labels: {
+			"oauth-personal": "Google account",
 			"oauth-business": "Gemini Enterprise",
 			"gemini-api-key": "Gemini API key",
 			"agent-platform": "Agent Platform (Vertex AI)"
@@ -199,6 +198,9 @@ var copy = {
 			enterpriseLocation: "Gemini Enterprise requires a multi-region GCP location (global, us, or eu). Update GCP location and sign in again.",
 			enterpriseLicense: "No Gemini Enterprise license was found for this account and GCP project. Check your project and license, then sign in again.",
 			licenseDenied: "This Google account does not have a valid Antigravity license (#3501). Check your license or choose another sign-in method.",
+			verificationLabel: "Verify your Google account",
+			verificationSuffix: ", then try again.",
+			verification: "Verify your Google account, then try again.",
 			credentialsRejected: "Antigravity rejected the configured credentials. Check the sign-in method, and the API key or GCP project it uses.",
 			browser: "Google sign-in failed. Start sign-in again.",
 			credentials: "Antigravity could not authenticate with the configured credentials."
@@ -282,7 +284,7 @@ var copy = {
 		inlineMediaBudgetExceeded: "Antigravity hit its inline media limit for this session and can no longer continue it. Your next message starts a fresh session, which won't remember this one.",
 		providerTurnFailed: "Antigravity stopped this turn because of an error.",
 		emptyMcpEnum: (name) => "An external MCP tool has an invalid empty enum on \"" + name + "\". Check or disable the offending server in ~/.gemini/config/mcp_config.json, then try again.",
-		accountVerification: verificationMessage,
+		accountVerification: "Verify your Google account in Antigravity settings, then try again.",
 		maxTurnRequests: "The agent stopped because it reached its request limit for this turn.",
 		maxTokens: "Antigravity reached the response length limit. Send a follow-up to continue.",
 		noSpawn: "This Buzz version can't run the Antigravity installer. Install it yourself with Google's install guide.",
@@ -302,6 +304,8 @@ var copy = {
 			licenseDenied: "This Google account does not have a valid Antigravity license (#3501)."
 		},
 		credentialsRejected: "Antigravity rejected those credentials. Check your sign-in in Antigravity settings.",
+		googleAuthOutdated: "Google account sign-in requires Antigravity 1.5.28 or later. Update Antigravity, or choose another sign-in method in Antigravity settings.",
+		googleAuthUnsupported: "This Antigravity version doesn't advertise Google account sign-in. Update Antigravity, or choose another sign-in method in Antigravity settings.",
 		enterpriseAuthUnsupported: "This Antigravity version doesn't advertise a compatible Gemini Enterprise sign-in method. Update this plugin or switch to a compatible agy version, or choose another sign-in method in Antigravity settings.",
 		licenseDenied: "This Google account does not have a valid Antigravity license (#3501). Check your license or choose another sign-in method in Antigravity settings.",
 		authFailed: "Antigravity couldn't sign in. Check your sign-in in Antigravity settings.",
@@ -527,6 +531,7 @@ var GEMINI_ENTERPRISE = "oauth-business";
 var GOOGLE_ACCOUNT = "oauth-personal";
 var GEMINI_API_KEY = "gemini-api-key";
 var SIGN_IN_METHODS = [
+	GOOGLE_ACCOUNT,
 	GEMINI_ENTERPRISE,
 	GEMINI_API_KEY,
 	"agent-platform"
@@ -541,26 +546,64 @@ var SIGN_IN_OPTIONS = SIGN_IN_METHODS.map((value) => ({
 	value,
 	label: signInLabel(value)
 }));
-var usesBrowser = (method) => method === GEMINI_ENTERPRISE;
-var usesCloudProject = (method) => usesBrowser(method) || method === "agent-platform";
+var usesBrowser = (method) => method === "oauth-personal" || method === "oauth-business";
+var usesCloudProject = (method) => method === "oauth-business" || method === "agent-platform";
+function normalizeAuth(auth) {
+	const cloud = usesCloudProject(auth.method);
+	return {
+		method: auth.method,
+		project: cloud ? auth.project.trim() : "",
+		location: cloud ? auth.location.trim() : ""
+	};
+}
 var authMethodIds = (hello) => Array.isArray(hello?.authMethods) ? new Set(hello.authMethods.flatMap((entry) => {
 	const id = record(entry).id;
 	return typeof id === "string" ? [id] : [];
 })) : void 0;
-function acpAuthMethod(method, hello) {
-	if (method !== "oauth-business") return method;
+var supportsGoogleAccountVersion = (hello) => {
+	const ver = acpVersion(hello?.agentInfo?.version);
+	return !!ver && compareSemver(ver, GOOGLE_ACCOUNT_MIN_VERSION) >= 0;
+};
+function resolveAcpAuthMethod(method, hello) {
 	const ids = authMethodIds(hello);
-	return ids && !ids.has("oauth-business") && ids.has("oauth-personal") ? GOOGLE_ACCOUNT : method;
-}
-function missingEnterpriseAuthMethod(method, hello) {
-	if (method !== "oauth-business") return false;
-	const ids = authMethodIds(hello);
-	return !!ids && !ids.has("oauth-business") && !ids.has("oauth-personal");
+	if (method === "oauth-personal") {
+		if (!supportsGoogleAccountVersion(hello)) return {
+			ok: false,
+			error: copy.error.googleAuthOutdated
+		};
+		return ids?.has("oauth-personal") ? {
+			ok: true,
+			methodId: GOOGLE_ACCOUNT
+		} : {
+			ok: false,
+			error: copy.error.googleAuthUnsupported
+		};
+	}
+	if (method === "oauth-business") {
+		if (ids?.has("oauth-business")) return {
+			ok: true,
+			methodId: GEMINI_ENTERPRISE
+		};
+		if (!ids?.has("oauth-personal") || !supportsGoogleAccountVersion(hello)) return {
+			ok: false,
+			error: copy.error.enterpriseAuthUnsupported
+		};
+		return {
+			ok: true,
+			methodId: GOOGLE_ACCOUNT
+		};
+	}
+	return {
+		ok: true,
+		methodId: method
+	};
 }
 function authIssue(auth) {
-	if (!auth.project || !auth.location) return usesCloudProject(auth.method) ? copy.signIn.issue[usesBrowser(auth.method) ? "enterprise" : "platform"] : void 0;
+	if (!usesCloudProject(auth.method)) return;
+	if (!auth.project || !auth.location) return copy.signIn.issue[auth.method === "oauth-business" ? "enterprise" : "platform"];
 }
-function profileSettings({ method, project, location }) {
+function profileSettings(auth) {
+	const { method, project, location } = normalizeAuth(auth);
 	return JSON.stringify({
 		auth: { type: method },
 		gcp: project || location ? {
@@ -611,6 +654,11 @@ var POST_PROMPT_STREAM_VERSION = [
 	1,
 	5,
 	10
+];
+var GOOGLE_ACCOUNT_MIN_VERSION = [
+	1,
+	5,
+	28
 ];
 var version = (text, re) => {
 	const parts = text.match(re)?.slice(1).map(Number);
@@ -3883,9 +3931,11 @@ function classifyStructured(failure, reason, now, reached = false) {
 	if (/\bmessages\.\d+\.content\.\d+(?:\.thinking\.signature: Field required|: Invalid \x60signature\x60 in \x60thinking\x60 block)/.test(text) || malformed(failure)) return broken;
 	const ver = verificationUrl(text);
 	if (ver) return {
-		message: copy.error.accountVerification(ver.url),
+		message: copy.error.accountVerification,
 		broken: checkpoint,
-		retry: false
+		retry: false,
+		verificationRequired: true,
+		...ver.url && { verificationUrl: ver.url }
 	};
 	if (code === "429" || name === "RESOURCE_EXHAUSTED" || /(?<![A-Z_])(?:RESOURCE_EXHAUSTED|NON_RETRYABLE_QUOTA_EXCEEDED)\b/.test(text) || THIRD_PARTY_QUOTA_RE.test(text)) return quota();
 	if (checkpoint) return broken;
@@ -3983,6 +4033,13 @@ var SignInRequired = class extends AgyError {
 		this.detail = clean;
 	}
 };
+var AccountVerificationRequired = class extends AgyError {
+	url;
+	constructor(url) {
+		super(copy.error.accountVerification);
+		this.url = url;
+	}
+};
 var ModelUnavailableError = class extends AgyError {
 	model;
 	constructor(model, message = copy.error.settingNotOffered) {
@@ -4060,7 +4117,15 @@ function acpErrorText(error) {
 	return parts.join("\n");
 }
 var isNoBrowserError = (e) => e instanceof AcpError && e.code === -32603 && e.detail.startsWith("No browser is available here");
-var isSignInRequired = (e) => e instanceof SignInRequired || isNoBrowserError(e) || e instanceof AcpError && (e.code === -32e3 || AUTH_GRANT_RE.test(acpErrorText(e)));
+function verificationChallenge(error) {
+	if (error instanceof AccountVerificationRequired) return error;
+	if (!(error instanceof AcpError)) return;
+	const text = acpErrorText(error);
+	if (!text || isDiskFullText(text) || isMcpInitFailure(error) || isLicenseDeniedText(text)) return;
+	const ver = verificationUrl(text);
+	if (ver) return new AccountVerificationRequired(ver.url);
+}
+var isSignInRequired = (e) => e instanceof SignInRequired || isNoBrowserError(e) || e instanceof AcpError && e.method !== "logout" && !verificationChallenge(e) && (e.code === -32e3 || AUTH_GRANT_RE.test(acpErrorText(e)));
 var isDiskFullError = (e) => e instanceof DiskFullError || (e instanceof ProcessExited ? !!classifyProcessExit(e.code, e.stderr) : e instanceof AcpError ? isDiskFullText(acpErrorText(e)) : isDiskFullText(e instanceof Error ? e.message : ""));
 var UNEXPECTED_EXIT_RE = /exited unexpectedly/i;
 function isCrashLogCandidate(e) {
@@ -4085,6 +4150,8 @@ function signInDetail(error) {
 	return "";
 }
 function authFailure(error) {
+	const verification = verificationChallenge(error);
+	if (verification) return verification;
 	if (isSignInRequired(error)) return error instanceof SignInRequired ? error : new SignInRequired(error instanceof AcpError ? acpErrorText(error) : void 0);
 	if (!(error instanceof AcpError)) return error;
 	if (error.code === -32602) return new AgyError(copy.error.credentialsRejected);
@@ -4571,13 +4638,23 @@ var sameOffered = (a, b) => {
 };
 var localError = (e) => e instanceof AgyError && !(e instanceof AcpError || e instanceof ProcessExited);
 var turnAdmission = ({ signedIn, operation }) => operation === "idle" ? signedIn ? "admit" : "signed-out" : "changing";
+function browserLogoutPlan(kind, method, hello) {
+	if (kind !== "sign-in" || !usesBrowser(method)) return { action: "none" };
+	return hello?.agentCapabilities?.auth?.logout ? { action: "logout" } : {
+		action: "unsupported",
+		error: copy.signIn.logoutUnsupported
+	};
+}
+function classifyLogoutError(wroteLogout, err) {
+	return wroteLogout && !(err instanceof AcpError) ? "uncertain" : "rejected";
+}
 var parseAuth = (value) => {
 	const method = trim$1(value?.method);
-	if (SIGN_IN_METHODS.some((m) => m === method)) return {
+	if (SIGN_IN_METHODS.some((m) => m === method)) return normalizeAuth({
 		method,
 		project: trim$1(value?.project),
 		location: trim$1(value?.location)
-	};
+	});
 };
 var valid = (list) => Array.isArray(list) && list.every((item) => typeof item?.id === "string" && typeof item.label === "string");
 var choice = ({ id, label }) => ({
@@ -4618,33 +4695,50 @@ var acpErrors = [
 	[/Gemini Enterprise licensing endpoints require a multi-region location/i, "enterpriseLocation"],
 	[/no Gemini Enterprise license found/i, "enterpriseLicense"]
 ];
-function messageFor(error, { kind, auth }) {
-	const { failure, logoutUnsupported, signOutFailed, refreshSignIn, refreshFailed, timeout } = copy.signIn;
-	if (kind === "sign-out") return localError(error) && (error.message === logoutUnsupported || error.message === timeout.signOut) ? error.message : signOutFailed;
+var SIGN_OUT_PASSTHROUGH = /* @__PURE__ */ new Set([
+	copy.signIn.logoutUnsupported,
+	copy.signIn.timeout.signOut,
+	copy.error.googleAuthOutdated,
+	copy.error.googleAuthUnsupported,
+	copy.error.enterpriseAuthUnsupported
+]);
+function failureFor(error, { kind, auth }) {
+	const { failure, signOutFailed, refreshSignIn, refreshFailed } = copy.signIn;
+	const fail = (message, url, verification) => ({
+		message,
+		url,
+		verification
+	});
+	if (kind === "sign-out") return fail(localError(error) && SIGN_OUT_PASSTHROUGH.has(error.message) ? error.message : signOutFailed);
 	const exitFailure = error instanceof ProcessExited ? classifyProcessExit(error.code, error.stderr) : void 0;
 	const mcpInit = isMcpInitFailure(error);
 	const acpText = error instanceof AcpError ? acpErrorText(error) : "";
 	const licenseDenied = !exitFailure && !mcpInit && !!acpText && isLicenseDeniedText(acpText);
 	const diskFull = !exitFailure && !mcpInit && !licenseDenied && (isDiskFullError(error) || !!acpText && isDiskFullText(acpText));
-	if (kind === "refresh") return isSignInRequired(error) ? refreshSignIn : mcpInit ? copy.error.mcpServerInitFailed : exitFailure ? exitFailure.message : licenseDenied ? failure.licenseDenied : diskFull ? copy.error.diskFull : localError(error) ? error.message : refreshFailed;
+	const verification = !exitFailure && !diskFull ? verificationChallenge(error) : void 0;
+	if (kind === "refresh") {
+		if (verification) return fail(failure.verification, verification.url, true);
+		return fail(isSignInRequired(error) ? refreshSignIn : mcpInit ? copy.error.mcpServerInitFailed : exitFailure ? exitFailure.message : licenseDenied ? failure.licenseDenied : diskFull ? copy.error.diskFull : localError(error) ? error.message : refreshFailed);
+	}
 	const browser = usesBrowser(auth.method);
-	if (localError(error)) return error.message;
-	if (exitFailure) return exitFailure.message;
-	if (error instanceof ProcessExited) return failure.exited(error.code);
+	if (verification) return fail(failure.verification, verification.url, true);
+	if (localError(error)) return fail(error.message);
+	if (exitFailure) return fail(exitFailure.message);
+	if (error instanceof ProcessExited) return fail(failure.exited(error.code));
 	if (error instanceof AcpError) {
-		if (mcpInit) return copy.error.mcpServerInitFailed;
-		if (licenseDenied) return failure.licenseDenied;
-		if (diskFull) return copy.error.diskFull;
+		if (mcpInit) return fail(copy.error.mcpServerInitFailed);
+		if (licenseDenied) return fail(failure.licenseDenied);
+		if (diskFull) return fail(copy.error.diskFull);
 		const text = acpText;
 		const matched = acpErrors.find(([re]) => re.test(text))?.[1];
-		if (matched) return failure[matched];
-		if (error.method === "session/new" && error.code === -32603) return failure.noSession;
-		if (browser && error.method === "authenticate" && isNoBrowserError(error)) return failure.noBrowser;
-		if (!browser && error.code === -32602) return failure.credentialsRejected;
+		if (matched) return fail(failure[matched]);
+		if (error.method === "session/new" && error.code === -32603) return fail(failure.noSession);
+		if (browser && error.method === "authenticate" && isNoBrowserError(error)) return fail(failure.noBrowser);
+		if (!browser && error.code === -32602) return fail(failure.credentialsRejected);
 		const detail = error.code !== -32e3 ? providerFailureMessage(text) : "";
-		if (detail && !/^(?:internal error|unknown error|authentication failed)$/i.test(detail)) return `${browser ? failure.browser : failure.credentials} ${detail}`;
+		if (detail && !/^(?:internal error|unknown error|authentication failed)$/i.test(detail)) return fail(`${browser ? failure.browser : failure.credentials} ${detail}`);
 	}
-	return browser ? failure.browser : failure.credentials;
+	return fail(browser ? failure.browser : failure.credentials);
 }
 function createAccount(host, store, dataFolders = false) {
 	const folders = dataFolders && host.setupFolder ? new DataFolders((input) => host.setupFolder(input), store) : void 0;
@@ -4675,6 +4769,7 @@ function createAccount(host, store, dataFolders = false) {
 		return true;
 	};
 	let flow, fsOp = Promise.resolve(), keyRead, disposed = false, changes = 0, change = "credentials";
+	let verificationSeq = 0, pendingVerification;
 	let cachedShellKey, shellKeyEpoch = 0;
 	let renewals = 0, handoffSeq = 0, ackedHandoffSeq = 0;
 	const clearShellKeyCache = () => {
@@ -4735,19 +4830,36 @@ function createAccount(host, store, dataFolders = false) {
 	};
 	const commit = (update) => {
 		if (disposed) return;
-		state = {
+		const next = {
 			...state,
 			...update,
 			verified,
 			hint: flow?.hint
 		};
+		if (next.phase !== "failed") {
+			next.error = void 0;
+			next.errorUrl = void 0;
+		} else if ("error" in update && !("errorUrl" in update)) next.errorUrl = void 0;
+		next.verification = verified && (next.phase === "signed-in" || next.phase === "failed") && pendingVerification ? pendingVerification.url ? { url: pendingVerification.url } : {} : void 0;
+		state = next;
 		for (const fn of listeners) fn();
 	};
 	const bump = (kind) => {
 		changes++;
 		change = kind;
 	};
+	const retireAfterLogout = (active, forceCommit = false) => {
+		if (active.retiredLogout || !same(active.auth, state.auth)) return;
+		active.retiredLogout = true;
+		clearShellKeyCache();
+		pendingVerification = void 0;
+		verified = false;
+		save(STORAGE_KEYS.signedIn);
+		if (active.kind !== "sign-out" && changes === active.startGeneration) bump("credentials");
+		if (forceCommit) commit(state.phase === "signed-in" ? { phase: "signed-out" } : {});
+	};
 	const reset = () => {
+		pendingVerification = void 0;
 		verified = false;
 		efforts.clear();
 		for (const k of [
@@ -4756,9 +4868,10 @@ function createAccount(host, store, dataFolders = false) {
 			STORAGE_KEYS.efforts
 		]) save(k);
 	};
-	const stop = () => {
+	const stop = (retireLogout = true) => {
 		const prev = flow;
 		flow = void 0;
+		if (retireLogout && prev?.phase === "logging-out") retireAfterLogout(prev, false);
 		prev?.stop.abort();
 	};
 	const serialize = (fn, signal) => {
@@ -4933,6 +5046,23 @@ function createAccount(host, store, dataFolders = false) {
 			}
 		}
 	}
+	async function performLogout(active, client) {
+		const { signal } = active;
+		try {
+			await setupCall(client, "logout", {}, signal, () => {
+				if (signal.aborted || flow !== active) return signal.reason ?? new DOMException("Stopped", "AbortError");
+				active.phase = "logging-out";
+			});
+			active.phase = "logged-out";
+			retireAfterLogout(active, active.kind !== "sign-out");
+			signal.throwIfAborted();
+		} catch (err) {
+			const wrote = active.phase === "logging-out";
+			if (wrote) active.phase = "logout-failed";
+			if (classifyLogoutError(wrote, err) === "uncertain") retireAfterLogout(active, true);
+			throw err;
+		}
+	}
 	async function fetchModels(active) {
 		const cmd = host.setupFolder?.bind(host), folder = (await cmd?.("new\n").catch(() => null))?.replace(/\n$/, "");
 		if (!cmd || !folder?.startsWith("/") || folder.includes("\n")) throw new AgyError(copy.error.setupFolderFailed);
@@ -4951,8 +5081,12 @@ function createAccount(host, store, dataFolders = false) {
 		const { signal, auth } = active;
 		try {
 			return await rpc(active, async (client, hello) => {
-				if (missingEnterpriseAuthMethod(auth.method, hello)) throw new AgyError(copy.error.enterpriseAuthUnsupported);
-				await client.call("authenticate", { methodId: acpAuthMethod(auth.method, hello) }, signal);
+				const resolved = resolveAcpAuthMethod(auth.method, hello);
+				if (!resolved.ok) throw new AgyError(resolved.error);
+				const logoutPlan = browserLogoutPlan(active.kind, auth.method, hello);
+				if (logoutPlan.action === "unsupported") throw new AgyError(logoutPlan.error);
+				if (logoutPlan.action === "logout") await performLogout(active, client);
+				await client.call("authenticate", { methodId: resolved.methodId }, signal);
 				active.phase = "authenticated";
 				hint(active);
 				signal.throwIfAborted();
@@ -4996,9 +5130,10 @@ function createAccount(host, store, dataFolders = false) {
 			});
 			if (prior.length) await withSignal(Promise.all(prior), signal);
 			return serialize(() => rpc(active, async (client, hello) => {
+				const resolved = resolveAcpAuthMethod(auth.method, hello);
+				if (!resolved.ok) throw new AgyError(resolved.error);
 				if (!hello.agentCapabilities?.auth?.logout) throw new AgyError(copy.signIn.logoutUnsupported);
-				await setupCall(client, "logout", {}, signal);
-				signal.throwIfAborted();
+				await performLogout(active, client);
 				reset();
 				if (flow === active) {
 					active.hint = void 0;
@@ -5018,7 +5153,10 @@ function createAccount(host, store, dataFolders = false) {
 			const offered = await fetchModels(active);
 			signal.throwIfAborted();
 			const wasVerified = verified;
-			if (kind === "sign-in") bump("credentials");
+			if (kind === "sign-in") {
+				bump("credentials");
+				pendingVerification = void 0;
+			} else if (pendingVerification && pendingVerification.seq <= active.verificationAtStart) pendingVerification = void 0;
 			verified = true;
 			if (kind === "sign-in" || !wasVerified) renewals++;
 			save(STORAGE_KEYS.signedIn, auth);
@@ -5043,8 +5181,12 @@ function createAccount(host, store, dataFolders = false) {
 		} catch (e) {
 			if (!signal.aborted && same(auth, state.auth) && isSignInRequired(e)) {
 				clearShellKeyCache();
-				verified = false;
-				save(STORAGE_KEYS.signedIn);
+				pendingVerification = void 0;
+				if (verified) {
+					verified = false;
+					save(STORAGE_KEYS.signedIn);
+					bump("lost");
+				} else save(STORAGE_KEYS.signedIn);
 			}
 			throw e;
 		}
@@ -5058,9 +5200,12 @@ function createAccount(host, store, dataFolders = false) {
 			auth: state.auth,
 			stop: abort,
 			signal: AbortSignal.any([abort.signal, deadline.signal]),
-			phase: "starting"
+			phase: "starting",
+			startGeneration: changes,
+			verificationAtStart: verificationSeq,
+			retiredLogout: false
 		};
-		if (disposed) return messageFor(void 0, active);
+		if (disposed) return failureFor(void 0, active).message;
 		flow = active;
 		const t = copy.signIn.timeout;
 		const timer = setTimeout(() => deadline.abort(new AgyError(kind === "sign-out" ? t.signOut : kind === "refresh" ? t.refresh : active.phase === "starting" ? t.notResponding : active.phase === "authenticated" ? t.authenticated : usesBrowser(active.auth.method) ? t.expired : t.unreachable)), kind === "sign-in" ? 3e5 : 9e4);
@@ -5071,16 +5216,28 @@ function createAccount(host, store, dataFolders = false) {
 		try {
 			await withSignal(task, deadline.signal);
 		} catch (e) {
-			const msg = messageFor(deadline.signal.reason ?? e, active);
+			const err = deadline.signal.reason ?? e;
+			if (active.phase === "logging-out" && classifyLogoutError(true, err) === "uncertain") {
+				active.phase = "logout-failed";
+				retireAfterLogout(active, false);
+			}
+			const failure = failureFor(err, active);
 			if (flow === active) {
 				flow = void 0;
-				commit({
+				if (verified && failure.verification) {
+					pendingVerification = {
+						seq: ++verificationSeq,
+						...failure.url && { url: failure.url }
+					};
+					commit({ phase: "signed-in" });
+				} else commit({
 					phase: "failed",
-					error: msg
+					error: failure.message,
+					errorUrl: failure.url
 				});
 				if (verified) notifyRecovery();
 			}
-			return msg;
+			return failure.message;
 		} finally {
 			clearTimeout(timer);
 			clearTimeout(active.timer);
@@ -5102,6 +5259,9 @@ function createAccount(host, store, dataFolders = false) {
 		},
 		get renewals() {
 			return renewals;
+		},
+		get verificationSeq() {
+			return verificationSeq;
 		},
 		noteSignedOutHandoff: (renewalAtStart) => {
 			clearShellKeyCache();
@@ -5157,13 +5317,13 @@ function createAccount(host, store, dataFolders = false) {
 			};
 		},
 		setAuth: (patch) => {
-			const next = {
+			const next = normalizeAuth({
 				...state.auth,
 				...patch
-			};
+			});
 			if (same(next, state.auth)) return;
 			clearShellKeyCache();
-			stop();
+			stop(false);
 			reset();
 			save(STORAGE_KEYS.auth, next);
 			bump("credentials");
@@ -5177,6 +5337,7 @@ function createAccount(host, store, dataFolders = false) {
 		invalidate: (gen) => {
 			if (gen !== changes || !verified) return false;
 			clearShellKeyCache();
+			pendingVerification = void 0;
 			verified = false;
 			save(STORAGE_KEYS.signedIn);
 			bump("lost");
@@ -5185,6 +5346,21 @@ function createAccount(host, store, dataFolders = false) {
 				error: void 0
 			} : {});
 			return true;
+		},
+		noteVerification: (gen, url) => {
+			if (disposed || gen !== changes || !verified) return;
+			const next = url ? { url } : {};
+			const visibleChanged = !state.verification || state.verification.url !== next.url;
+			pendingVerification = {
+				seq: ++verificationSeq,
+				...next
+			};
+			if (visibleChanged) commit({});
+		},
+		clearVerification: (gen, seenSeq) => {
+			if (!pendingVerification || gen !== changes || pendingVerification.seq > seenSeq) return;
+			pendingVerification = void 0;
+			commit({});
 		},
 		learn: (auth, options, fallback) => {
 			if (!same(state.auth, auth)) return;
@@ -5249,21 +5425,18 @@ function createAccount(host, store, dataFolders = false) {
 			begin("refresh");
 		},
 		cancel: () => {
-			if (flow && state.phase !== "signing-out") {
-				stop();
-				commit({
-					phase: verified ? "signed-in" : "signed-out",
-					error: void 0
-				});
-				if (verified) notifyRecovery();
-			}
+			if (!flow || state.phase === "signing-out") return;
+			stop();
+			commit({ phase: verified ? "signed-in" : "signed-out" });
+			if (verified) notifyRecovery();
 		},
 		dispose: () => {
 			disposed = true;
 			clearShellKeyCache();
+			pendingVerification = void 0;
 			keyRead = void 0;
 			ackedHandoffSeq = handoffSeq;
-			stop();
+			stop(false);
 			listeners.clear();
 			recoveryListeners.clear();
 			activeClients.clear();
@@ -7523,15 +7696,12 @@ function agentViews(React, { account, readiness, ui, SaveButton, openProvider })
 			unconfirm();
 			setValidated(false);
 		} else if (confirm && (!hasVerified || busy)) unconfirm();
-		const next = {
-			method: draft.method,
-			project: draft.project.trim(),
-			location: draft.location.trim()
-		}, changed = !sameAuth(auth, next);
+		const next = normalizeAuth(draft), changed = !sameAuth(auth, next);
 		const retry = phase === "failed" && !changed;
 		const start = usesBrowser(draft.method) ? retry ? action.retrySignIn : action.signIn : retry ? action.retryConnect : action.connect;
 		const method = signedIn || !changed ? auth.method : draft.method;
-		const status = phase === "signed-in" ? st.signedIn(signInLabel(method)) : retry ? snap.error ?? l.failed : phase === "signed-out" || phase === "failed" ? st.signedOut(signInLabel(method), usesBrowser(method)) : phase === "signing-out" ? st.signingOut : st[phase];
+		const verificationNotice = hasVerified && !changed ? snap.verification : void 0;
+		const status = phase === "signed-in" ? st.signedIn(signInLabel(method)) : retry ? snap.errorUrl ? frag(h("a", link(snap.errorUrl), l.failure.verificationLabel), l.failure.verificationSuffix) : snap.error ?? l.failed : phase === "signed-out" || phase === "failed" ? st.signedOut(signInLabel(method), usesBrowser(method)) : phase === "signing-out" ? st.signingOut : st[phase];
 		const edit = (patch) => {
 			setDraft((p) => ({
 				...p,
@@ -7584,7 +7754,7 @@ function agentViews(React, { account, readiness, ui, SaveButton, openProvider })
 			placeholder: l[key].placeholder,
 			disabled: busy,
 			error: validated && !next[key] ? l[key].description : void 0
-		}))), draft.method === "gemini-api-key" && (!signedIn || changed) && note(frag(l.keyGuide.prompt, " ", h("a", link(l.keyGuide.url), l.keyGuide.link))), note(snap.hint ?? status, retry), h("div", {
+		}))), draft.method === "gemini-api-key" && (!signedIn || changed) && note(frag(l.keyGuide.prompt, " ", h("a", link(l.keyGuide.url), l.keyGuide.link))), note(snap.hint ?? status, retry), verificationNotice && note(verificationNotice.url ? frag(h("a", link(verificationNotice.url), l.failure.verificationLabel), l.failure.verificationSuffix) : l.failure.verification, true), h("div", {
 			ref: actionsRef,
 			tabIndex: -1,
 			className: "agy-section",
@@ -10071,6 +10241,7 @@ var initialResumeState = (resume) => ({
 	process: "original"
 });
 function resumeStep(state, method, error, disconnect) {
+	if (verificationChallenge(error)) return { step: "fail" };
 	const unauth = error instanceof AcpError && error.code === -32e3;
 	if (unauth && state.attempt !== "reauthed") return {
 		step: "reauthenticate_then_retry",
@@ -12339,6 +12510,7 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 			key,
 			started: now(),
 			renewalAtStart: account.renewals,
+			verificationAtStart: account.verificationSeq,
 			stop,
 			reply: NO_REPLY,
 			...flags,
@@ -12356,13 +12528,15 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 	}
 	function failureInfo(err, generation) {
 		const errorCode = turnFolderErrorCode(err);
-		const signIn = !errorCode && isSignInRequired(err), cleared = signIn && generation !== void 0 ? account.invalidate(generation) : void 0;
+		const verification = !errorCode ? verificationChallenge(err) : void 0;
+		if (verification && generation !== void 0) account.noteVerification(generation, verification.url);
+		const signIn = !errorCode && !verification && isSignInRequired(err), cleared = signIn && generation !== void 0 ? account.invalidate(generation) : void 0;
 		const signedOut = signIn || err instanceof AccountChanged && err.lost;
 		const detail = signIn ? signInDetail(err) : "";
 		const exitFailure = err instanceof ProcessExited ? classifyProcessExit(err.code, err.stderr) : void 0;
 		const mcpInit = isMcpInitFailure(err);
 		const diskFull = !exitFailure && !mcpInit && isDiskFullError(err);
-		const base = errorCode ? err instanceof Error && err.message ? err.message : TURN_FOLDER_MESSAGES[errorCode] : signIn ? detail ? `${copy.error.signInRequired} ${detail}` : copy.error.signInRequired : exitFailure ? exitFailure.message : mcpInit ? copy.error.mcpServerInitFailed : diskFull ? copy.error.diskFull : err instanceof AgyError ? err.message : copy.error.turnFailed;
+		const base = errorCode ? err instanceof Error && err.message ? err.message : TURN_FOLDER_MESSAGES[errorCode] : verification ? copy.error.accountVerification : signIn ? detail ? `${copy.error.signInRequired} ${detail}` : copy.error.signInRequired : exitFailure ? exitFailure.message : mcpInit ? copy.error.mcpServerInitFailed : diskFull ? copy.error.diskFull : err instanceof AgyError ? err.message : copy.error.turnFailed;
 		const message = errorCode ? base : copy.error.withSettingsLink(base, signInLink);
 		const failedModel = err instanceof ModelUnavailableError ? err.model.trim() : "";
 		return {
@@ -12817,8 +12991,9 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 			proc.profile = launch.profile;
 			proc.startedAt = now();
 			const hello = await withSignal(proc.rpc.start((id, opts) => withRoom(() => host.spawn(id, opts), signal, true), cwd, launch, proc.agent, { signal }), signal);
-			if (missingEnterpriseAuthMethod(proc.auth.method, hello)) throw new AgyError(copy.error.enterpriseAuthUnsupported);
-			proc.authMethod = acpAuthMethod(proc.auth.method, hello);
+			const resolved = resolveAcpAuthMethod(proc.auth.method, hello);
+			if (!resolved.ok) throw new AgyError(resolved.error);
+			proc.authMethod = resolved.methodId;
 			proc.version = typeof hello.agentInfo?.version === "string" ? hello.agentInfo.version : void 0;
 			host.initialized?.(proc.version);
 			if (disposed || !proc.rpc.connected) throw cancellation();
@@ -13103,13 +13278,15 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 				if (err instanceof Retired) throw err;
 				err = await upgradeProcDiskFull(proc, err, signal);
 				signal.throwIfAborted();
+				const ver = verificationChallenge(err);
+				if (ver) throw ver;
 				const step = resumeStep(attempt, method, err, proc.rpc.gone.reason);
 				if (step.step === "fail") throw err;
 				if (step.step === "reauthenticate_then_retry") try {
 					await reauthenticate(proc, signal);
 				} catch (reauthErr) {
 					signal.throwIfAborted();
-					if (reauthErr instanceof SignInRequired || reauthErr instanceof SetupTimeoutError || reauthErr instanceof ProcessExited || proc.rpc.gone.aborted || !(reauthErr instanceof AcpError || reauthErr instanceof AgyError)) throw reauthErr;
+					if (reauthErr instanceof AccountVerificationRequired || reauthErr instanceof SignInRequired || reauthErr instanceof SetupTimeoutError || reauthErr instanceof ProcessExited || proc.rpc.gone.aborted || !(reauthErr instanceof AcpError || reauthErr instanceof AgyError)) throw reauthErr;
 					const authSuffix = reauthErr instanceof AgyError && reauthErr.message.startsWith(`${copy.error.authFailed} `) ? reauthErr.message.slice(copy.error.authFailed.length + 1) : reauthErr.message;
 					throw new SignInRequired(signInDetail(reauthErr) || safeAuthReason(authSuffix) || signInDetail(err));
 				}
@@ -13264,7 +13441,7 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 			const v = optVal(slot, "model");
 			return typeof v === "string" && v ? v : void 0;
 		};
-		let driving = true, started = false, active = false, completed = false, sent = false, keepAlive = false;
+		let driving = true, started = false, active = false, completed = false, sent = false, keepAlive = false, providerConfirmed = false;
 		let transport, questionFailure, ending;
 		let usage, cost, timer, endedModel = "";
 		let shown = delivery, firstPrepared, cursor = fulfilled.recovered ? void 0 : savedRow?.cursor;
@@ -13621,6 +13798,7 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 				if (isToolUpdateKind(kind)) out.output = out.tool = true;
 				if (kind === "plan" || kind === "plan_update") out.output = true;
 				if (kind === "usage_update" && (usdCost(data) ?? 0) > out.previousCost) out.usage = true;
+				if (out.usage || !out.slash && (out.output || out.tool)) providerConfirmed = true;
 			}
 			machine.onFrame(now(), data);
 		};
@@ -13686,9 +13864,11 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 			if (hooks.delivery?.current() === false) return "withdrawn";
 			const seq = ++sequence, abort = new AbortController();
 			let submittedModel = model() ?? "";
+			const txt = content.find((r) => r.type === "text")?.text, slashCommand = typeof txt === "string" && isSlashCommand(txt);
 			const prompt = {
 				abort,
 				started: false,
+				slash: slashCommand,
 				output: false,
 				tool: false,
 				text: "",
@@ -13768,7 +13948,6 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 					(async () => {
 						const after = before ? await probe((s) => probeLog(before.max, s, logTurnStart(before, machine.firstBaseline))) : void 0;
 						const last = before && logStepAfter(before, after), holdBaseline = after ?? before;
-						const txt = content.find((r) => r.type === "text")?.text, slashCommand = typeof txt === "string" && isSlashCommand(txt);
 						const ev = last ?? (before && after && (!before.inode || before.inode === after.inode) ? after : void 0);
 						let failure = turnFailure(res.stopReason, last, now(), answeredPreviously(), submittedModel);
 						let hasPending = false;
@@ -13806,6 +13985,7 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 									retry: false
 								};
 							}
+							if (!failure && (!slashCommand || prompt.usage || hasUsage(res.usage))) providerConfirmed = true;
 							if (holdBaseline) slot.log = holdBaseline;
 							machine.onPromptSettled(seq, now(), res.stopReason, {
 								failure,
@@ -13947,6 +14127,7 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 			if (err !== void 0) return failureInfo(err, run.generation);
 			const rawErr = typeof resp?.error?.message === "string" ? resp.error.message : "";
 			const classified = rawErr ? classifyErrorText(rawErr) : void 0;
+			if (classified?.verificationRequired) return failureInfo(new AccountVerificationRequired(classified.verificationUrl), run.generation);
 			return classified?.signInRequired ? failureInfo(new SignInRequired(classified.detail), run.generation) : {
 				message: classified?.message ?? (rawErr ? providerFailureMessage(rawErr) : copy.error.providerTurnFailed),
 				notify: false,
@@ -14518,9 +14699,11 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 			}
 			if (final.outcome === "failed") {
 				if (final.failure?.signInRequired) throw new SignInRequired(final.failure.detail);
+				if (final.failure?.verificationRequired) throw new AccountVerificationRequired(final.failure.verificationUrl);
 				if (final.failure?.modelUnavailable) throw new ModelUnavailableError(final.failure.modelUnavailable, final.failure.message);
 				throw new AgyError(final.failure?.message ?? copy.error.turnFailed);
 			}
+			if (providerConfirmed && run.generation !== void 0) account.clearVerification(run.generation, run.verificationAtStart);
 			if (compact) {
 				slot.compactions++;
 				clearDigest(slot);
@@ -14573,6 +14756,7 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 		}
 	}
 	async function execute(delivery, run, owner, record, standalone, usageWake) {
+		run.verificationAtStart = account.verificationSeq;
 		const cfg = config(delivery.config), period = wakePeriod(delivery);
 		const agent = agentIdentity(delivery.agent);
 		if (!agent) throw new AgyError(copy.error.credentialBindFailed);
@@ -14804,7 +14988,7 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 					if (began) finishRec(record, "stopped", void 0, r.terminalize);
 					return stopped;
 				}
-				const info = failureInfo(r.folderFallback && !r.prompted && !turnFolderErrorCode(err) && !isSignInRequired(err) && !isDiskFullError(err) && !(err instanceof AccountChanged) && !(err instanceof AccountChanging) && !(err instanceof ModelUnavailableError) && !(err instanceof AttachmentError) ? new FallbackTurnError("fallback-session-unavailable") : err, r.generation);
+				const info = failureInfo(r.folderFallback && !r.prompted && !turnFolderErrorCode(err) && !isSignInRequired(err) && !verificationChallenge(err) && !isDiskFullError(err) && !(err instanceof AccountChanged) && !(err instanceof AccountChanging) && !(err instanceof ModelUnavailableError) && !(err instanceof AttachmentError) ? new FallbackTurnError("fallback-session-unavailable") : err, r.generation);
 				if (began) finishRec(record, info.stopped ? "stopped" : "failed", info.stopped ? void 0 : info.message, r.terminalize);
 				if (r.place) {
 					const activeOwner = r.owner ?? delivery;
@@ -14840,8 +15024,8 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 			...author(delivery)
 		});
 		const err = !owner ? copy.signIn.logoutNotOwner : account.operation() !== "idle" ? copy.error.signInChanging : await account.signOut();
-		const text = err ?? copy.signIn.signedOutFromChat;
-		if (err) finishRec(record, "failed", err);
+		const text = err ? copy.error.withSettingsLink(err, signInLink) : copy.signIn.signedOutFromChat;
+		if (err) finishRec(record, "failed", text);
 		try {
 			await kit.reply(delivery.agent, place, text, { notifyOwner: false });
 			if (!err) record({
@@ -14851,9 +15035,10 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 		} finally {
 			if (!err) finishRec(record, "done");
 		}
-		return err ? failed(err) : { ok: true };
+		return err ? failed(text) : { ok: true };
 	}
 	async function compactTurn(run, cfg, row, signal, record, agent) {
+		run.verificationAtStart = account.verificationSeq;
 		const stale = await awaitWarm(laneKey(run.member, run.key), signal);
 		if (stale?.ctrl.parked) {
 			if (stale.id !== row.id) await withSignal(closeSlot(stale, "replaced"), signal);
