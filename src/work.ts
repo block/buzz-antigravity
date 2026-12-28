@@ -6,6 +6,8 @@ type Messages = ReadonlyMap<string, string>;
 type Counts = ReadonlyMap<string, number>;
 type Inbox = ReadonlyMap<string, Messages | undefined>;
 type ParsedMsgEntry = readonly [name: string, row: Json | undefined];
+type ChildReport = { readonly time: number; readonly idle: boolean };
+type UndatedReport = { readonly name: string; readonly idle: boolean };
 type ParsedMsgCache = {
   readonly rawKeys: readonly string[];
   readonly rawVals: readonly string[];
@@ -15,9 +17,10 @@ type ParsedMsgCache = {
   readonly unreadable: boolean;
   readonly allReportsValid: boolean;
   readonly stopTime: number;
-  readonly reportsBySender: ReadonlyMap<string, number>;
-  readonly undatedReportsBySender: ReadonlyMap<string, readonly string[]> | undefined;
+  readonly reportsBySender: ReadonlyMap<string, ChildReport>;
+  readonly undatedReportsBySender: ReadonlyMap<string, readonly UndatedReport[]> | undefined;
 };
+const NON_TOOL_RESULT_STEP_TYPES = new Set(["PLANNER_RESPONSE", "SYSTEM_MESSAGE", "USER_INPUT", "CHECKPOINT", "ERROR_MESSAGE"]);
 export const RESUME_GRACE_MS = 120_000;
 const high = "MESSAGE_PRIORITY_HIGH", low = "MESSAGE_PRIORITY_LOW", skew = 5000;
 const notice = "[Notice] All your subagents and background tasks have been stopped";
@@ -52,6 +55,27 @@ function validReport(r: Json) {
   return !!tool && optStr(tool.conversationId) &&
     (tool.toolCall === undefined || !!call && typeof call.id === "string" && typeof call.name === "string" && optStr(call.argumentsJson));
 }
+function mergeReport(prev: ChildReport | undefined, time: number, idle: boolean): ChildReport {
+  if (!prev || time > prev.time || time === prev.time && idle && !prev.idle) return { time, idle };
+  return prev;
+}
+export function classifyParentMessage(raw: string) {
+  const row = decode(raw);
+  if (!row) return { unreadable: true as const, validReport: false };
+  const isValidReport = validReport(row);
+  const stop = stopNotice(row) ? date(row.timestamp, -Infinity) : -Infinity;
+  const rid = reportId(row);
+  const reportTime = rid !== undefined ? date(row.timestamp, NaN) : NaN;
+  return {
+    unreadable: false as const,
+    validReport: isValidReport,
+    stopTime: Number.isFinite(stop) ? stop : undefined,
+    reportId: rid,
+    reportTime: Number.isFinite(reportTime) ? reportTime : undefined,
+    reportIdle: row.sender === "system",
+    sender: typeof row.sender === "string" && row.sender ? row.sender : undefined,
+  };
+}
 const msgCache = new WeakMap<Messages, ParsedMsgCache>();
 function parsedMessages(m: Messages) {
   const hit = msgCache.get(m);
@@ -64,8 +88,8 @@ function parsedMessages(m: Messages) {
     if (same) return hit;
   }
   const rawKeys: string[] = [], rawVals: string[] = [], parsed: ParsedMsgEntry[] = [];
-  const reportsBySender = new Map<string, number>();
-  let undatedReportsBySender: Map<string, string[]> | undefined;
+  const reportsBySender = new Map<string, ChildReport>();
+  let undatedReportsBySender: Map<string, UndatedReport[]> | undefined;
   let hasRead = false, readReceipts: Json | undefined, unreadable = false, allReportsValid = true, stopTime = -Infinity;
   for (const [k, raw] of m) {
     rawKeys.push(k); rawVals.push(raw);
@@ -77,12 +101,13 @@ function parsedMessages(m: Messages) {
     if (allReportsValid && !validReport(row)) allReportsValid = false;
     const rid = reportId(row);
     if (rid !== undefined) {
-      const ts = date(row.timestamp, NaN);
-      if (Number.isFinite(ts)) reportsBySender.set(rid, Math.max(reportsBySender.get(rid) ?? -Infinity, ts));
+      const idle = row.sender === "system", ts = date(row.timestamp, NaN);
+      if (Number.isFinite(ts)) reportsBySender.set(rid, mergeReport(reportsBySender.get(rid), ts, idle));
       else {
         undatedReportsBySender ??= new Map();
         const list = undatedReportsBySender.get(rid);
-        if (list) list.push(k); else undatedReportsBySender.set(rid, [k]);
+        const item = { name: k, idle };
+        if (list) list.push(item); else undatedReportsBySender.set(rid, [item]);
       }
     }
   }
@@ -144,12 +169,34 @@ function unread(m: Messages, missing = false, since?: number, ignored?: Readonly
   }
   return ids;
 }
+function isWakingSystemStep(step: Json) {
+  const body = text(step.content);
+  return !transcriptStop(body) && (body.includes("priority=" + high) || !body.includes("priority=" + low));
+}
 function lastPending(transcript: string, user: boolean) {
-  const step = decode(lastLine(transcript)), body = text(step?.content);
-  if (user && step?.type === "USER_INPUT" || step?.type === "SYSTEM_MESSAGE" && (body.includes("priority=" + high) || !body.includes("priority=" + low))) return step;
+  let end = transcript.length, compacted = false;
+  while (end > 0) {
+    const nl = transcript.lastIndexOf("\n", end - 1);
+    const line = transcript.slice(nl + 1, end).trim();
+    end = nl;
+    if (!line) continue;
+    const step = decode(line);
+    if (!step) return;
+    if (step.type === "CHECKPOINT") { compacted = true; continue; }
+    if (compacted && typeof step.type === "string" && !NON_TOOL_RESULT_STEP_TYPES.has(step.type)) {
+      const st = String(step.status ?? "").trim().toUpperCase();
+      if (st === "DONE" || st === "ERROR" || ACTIVE_STEPS.has(st)) return { step, compacted: true };
+      return;
+    }
+    const body = text(step.content);
+    if (user && step.type === "USER_INPUT" || step.type === "SYSTEM_MESSAGE" && (body.includes("priority=" + high) || !body.includes("priority=" + low))) {
+      return { step, compacted: false };
+    }
+    return;
+  }
 }
 export function capturePendingReplyBaseline(m: Messages, transcript: string, missing = false, includeUser = false): PendingReplyBaseline {
-  const step = lastPending(transcript, includeUser)?.step_index;
+  const step = lastPending(transcript, includeUser)?.step.step_index;
   return { ignoredMessageIds: unread(m, missing), ...(Number.isSafeInteger(step) && { ignoredTranscriptStep: step }) };
 }
 export function mergePendingReplyBaseline(a?: PendingReplyBaseline, b?: PendingReplyBaseline): PendingReplyBaseline {
@@ -158,9 +205,9 @@ export function mergePendingReplyBaseline(a?: PendingReplyBaseline, b?: PendingR
 }
 export function pendingReply(m: Messages, transcript: string, since?: number, missing = false, base?: PendingReplyBaseline, includeUser = false) {
   if (unread(m, missing, since, base?.ignoredMessageIds).size) return true;
-  const row = lastPending(transcript, includeUser);
-  if (!row || base?.ignoredTranscriptStep !== undefined && Number.isSafeInteger(row.step_index) && row.step_index <= base.ignoredTranscriptStep) return false;
-  return since === undefined || date(row.created_at, Infinity) >= since - skew;
+  const hit = lastPending(transcript, includeUser);
+  if (!hit || base?.ignoredTranscriptStep !== undefined && Number.isSafeInteger(hit.step.step_index) && hit.step.step_index <= base.ignoredTranscriptStep) return false;
+  return true;
 }
 
 const validChild = (id: string, v?: Json) => !!v && (v.conversationId === undefined || v.conversationId === id);
@@ -172,20 +219,67 @@ export function aliveChildren(children: Messages) {
 }
 function lastReport(m: Messages, id: string, mtimes?: Counts) {
   const c = parsedMessages(m);
-  let t = c.reportsBySender.get(id);
+  let best = c.reportsBySender.get(id);
   const undated = c.undatedReportsBySender?.get(id);
-  if (undated) for (const name of undated) {
+  if (undated) for (const { name, idle } of undated) {
     const fb = mtimes?.get(name);
-    t = Math.max(t ?? -Infinity, Number.isFinite(fb) ? fb! : Infinity);
+    best = mergeReport(best, Number.isFinite(fb) ? fb! : Infinity, idle);
   }
-  return t;
+  return best;
 }
-export function childTranscriptFinalized(parent: string, child: string, record: string, reports: Messages, inbox: Messages, mtimes?: Counts) {
+function lastChildTurnStep(transcript: string) {
+  let end = transcript.length;
+  while (end > 0) {
+    const nl = transcript.lastIndexOf("\n", end - 1);
+    const line = transcript.slice(nl + 1, end).trim();
+    end = nl;
+    if (!line) continue;
+    const step = decode(line);
+    if (!step) return;
+    if (step.type === "CHECKPOINT") continue;
+    if (step.type === "SYSTEM_MESSAGE" && !isWakingSystemStep(step)) continue;
+    return step;
+  }
+}
+function endsChildTurn(step: Json) {
+  const st = String(step.status ?? "").trim().toUpperCase();
+  if (st === "CANCELED" || st === "CANCELLED" || step.type === "ERROR_MESSAGE") return true;
+  if (step.type !== "PLANNER_RESPONSE" || isActiveStep(step)) return false;
+  if (st === "ERROR") return true;
+  if (!Array.isArray(step.tool_calls) || !step.tool_calls.length) return true;
+  return step.tool_calls.every(c => text(fields(c)?.name).trim() === "swarm_wait");
+}
+function hasOpenPostReportTurn(report: ChildReport, childInbox: Messages, transcript?: string, wake?: boolean) {
+  let wokenAt = -Infinity;
+  if (Number.isFinite(report.time)) {
+    for (const [, r] of parsedMessages(childInbox).entries) {
+      if (!r || stopNotice(r) || r.priority !== high) continue;
+      const ts = date(r.timestamp, -Infinity);
+      if (ts > report.time) wokenAt = Math.max(wokenAt, ts);
+    }
+  }
+  const woken = Number.isFinite(wokenAt);
+  if (!woken && report.idle) return false;
+  const lastStep = transcript !== undefined ? lastChildTurnStep(transcript) : undefined;
+  if (!lastStep) return woken && wake === true;
+  if (!endsChildTurn(lastStep)) return true;
+  if (!woken) return false;
+  if (wake === true) return true;
+  const endedAt = date(lastStep.created_at, NaN);
+  if (!Number.isFinite(endedAt)) return false;
+  const cutoff = MS_PREC_RE.test(text(lastStep.created_at)) ? wokenAt : Math.floor(wokenAt / 1000) * 1000;
+  return endedAt < cutoff;
+}
+export function childTranscriptFinalized(
+  parent: string, child: string, record: string, reports: Messages, inbox: Messages,
+  mtimes?: Counts, childTranscript?: string, wake?: boolean,
+) {
   const parsed = decode(record);
   if (!validChild(child, parsed)) return false;
   if (terminal(parsed!)) return true;
   const rep = lastReport(reports, child, mtimes);
-  return rep !== undefined && rep > latest(inbox, r => r.sender === parent);
+  if (rep === undefined || parentSentAfter(inbox, parent, rep.time)) return false;
+  return !hasOpenPostReportTurn(rep, inbox, childTranscript, wake);
 }
 
 export const decodeArg = (v: unknown) => { if (typeof v !== "string") return v; try { return JSON.parse(v); } catch { return v; } };
@@ -322,7 +416,14 @@ const ancestorSentAfter = (inbox: Messages, ancestors: ReadonlySet<string>, rep?
 const parentSentAfter = (inbox: Messages, parent: string, rep?: number) =>
   rep === undefined || latest(inbox, r => r.sender === parent && r.priority !== low) > rep;
 export const hasParentSentAfterReport = (parent: string, child: string, reports: Messages, inbox: Messages, mtimes?: Counts) =>
-  parentSentAfter(inbox, parent, lastReport(reports, child, mtimes));
+  parentSentAfter(inbox, parent, lastReport(reports, child, mtimes)?.time);
+export function hasChildOpenWork(
+  parent: string, child: string, reports: Messages, inbox: Messages,
+  mtimes?: Counts, transcript?: string, wake?: boolean,
+) {
+  const rep = lastReport(reports, child, mtimes);
+  return parentSentAfter(inbox, parent, rep?.time) || rep !== undefined && hasOpenPostReportTurn(rep, inbox, transcript, wake);
+}
 const wakeOf = (id: string | undefined, box: Messages | undefined, map?: ReadonlyMap<string, boolean>) =>
   map ? (id ? map.get(id) : undefined) : box ? inboxUnreadWake(box) : undefined;
 function stopped(time: number | undefined, inbox: Messages | undefined, step: number | undefined, wake: boolean | undefined, priorProc = false, now = Date.now(), noTranscript = false) {
@@ -401,7 +502,7 @@ export const MAX_DESCENDANT_DEPTH = 4;
 export type ChildDirectState = "finished" | "stopped" | "live" | "reported" | "unknown";
 export function evaluateDescendantChild(input: {
   parentId: string; ancestorIds?: readonly string[]; parentMessages: Messages; parentMtimes?: Counts; parentMessagesComplete: boolean;
-  inheritedStop?: number; childId: string; record?: string; inbox?: Messages;
+  inheritedStop?: number; childId: string; record?: string; inbox?: Messages; transcript?: string;
   step?: number; wake?: boolean; noTranscript?: boolean; processStartedAt?: number; now?: number;
 }): ChildDirectState {
   const rec = decode(input.record);
@@ -414,7 +515,9 @@ export function evaluateDescendantChild(input: {
     stopped(input.processStartedAt, input.inbox, input.step, input.wake, true, input.now, input.noTranscript ?? false)) return "stopped";
   if (!input.parentMessagesComplete || pmc.unreadable || pmc.hasRead && !pmc.receipts || ic.unreadable) return "unknown";
   const ancestors = new Set(input.ancestorIds?.length ? input.ancestorIds : [input.parentId]);
-  return ancestorSentAfter(input.inbox, ancestors, lastReport(input.parentMessages, input.childId, input.parentMtimes)) ? "live" : "reported";
+  const rep = lastReport(input.parentMessages, input.childId, input.parentMtimes);
+  if (ancestorSentAfter(input.inbox, ancestors, rep?.time) || rep !== undefined && hasOpenPostReportTurn(rep, input.inbox, input.transcript, input.wake)) return "live";
+  return "reported";
 }
 type ProbeOptions = {
   messageMtimes?: Counts; processStartedAt?: number; childSteps?: Counts; childUnreadWake?: ReadonlyMap<string, boolean>;
@@ -424,12 +527,12 @@ type ProbeOptions = {
 };
 type IdleWork = IdleInbox & ProbeOptions & {
   parentId: string; messagesComplete?: boolean; messagesOverLimit?: boolean; receiptsUnavailable?: boolean;
-  pendingReplyBaseline?: PendingReplyBaseline; transcript: string; inboxes: Inbox;
+  pendingReplyBaseline?: PendingReplyBaseline; pendingReplySince?: number; transcript: string; inboxes: Inbox;
 };
 export type LiveWork = "live" | "idle" | "unknown";
-export function liveWorkAtIdle(files: IdleWork, baseline = files.pendingReplyBaseline): LiveWork {
+export function liveWorkAtIdle(files: IdleWork, baseline = files.pendingReplyBaseline, since = files.pendingReplySince): LiveWork {
   const { messages, transcript, inboxes, children } = files;
-  if (pendingReply(messages, transcript, undefined, files.receiptsUnavailable || files.messagesOverLimit, baseline)) return "live";
+  if (pendingReply(messages, transcript, since, files.receiptsUnavailable || files.messagesOverLimit, baseline)) return "live";
   const mc = parsedMessages(messages), stop = mc.stopTime;
   if (pendingBackgroundTasks(transcript, messages, Number.isFinite(stop) ? stop : 0, files.releasedCommands).length) return "live";
   const last = lastLine(transcript);
@@ -483,7 +586,8 @@ export function liveWorkAtIdle(files: IdleWork, baseline = files.pendingReplyBas
     if (parsedMessages(box).unreadable) unknown = true;
     const step = files.childSteps?.get(id), wake = wakeOf(id, box, files.childUnreadWake), noTr = files.childNoTranscript?.has(id) ?? false;
     if (stopped(stop, box, step, wake, false, files.now) || stopped(files.processStartedAt, box, step, wake, true, files.now, noTr)) continue;
-    if (parentSentAfter(box, files.parentId, lastReport(messages, id, files.messageMtimes)) || files.childDescendantsLive?.has(id)) return "live";
+    const rep = lastReport(messages, id, files.messageMtimes);
+    if (parentSentAfter(box, files.parentId, rep?.time) || rep !== undefined && hasOpenPostReportTurn(rep, box, files.childTranscripts?.get(id), wake) || files.childDescendantsLive?.has(id)) return "live";
     if (files.childDescendantsUnknown?.has(id)) unknown = true;
   }
   return unknown ? "unknown" : "idle";
@@ -595,11 +699,12 @@ export function reconcileChildren(
     const launches = box ? childLaunches(parent, box) : [], calls = new Set(launches.map(v => v.id));
     const step = options?.childSteps?.get(id), wake = wakeOf(id, box, options?.childUnreadWake), noTr = options?.childNoTranscript?.has(id) ?? false;
     const rep = reportsValid ? lastReport(reports, id, options?.messageMtimes) : undefined;
+    const openAfterReport = rep !== undefined && !!box && hasOpenPostReportTurn(rep, box, options?.childTranscripts?.get(id), wake);
     let status: ChildStatus | undefined;
     if (deadSet.has(id) || validChild(id, rec) && terminal(rec!)) status = "finished";
     else if (resting.has(id) || stopped(stop, box, step, wake, false, options?.now) || !member && stopped(options?.processStartedAt, box, step, wake, true, options?.now, noTr)) status = "resting";
     else if (!member && alive.has(id) && (options?.reportsFailed || options?.failedChildren?.has(id) || options?.budgetExceeded && !box)) status = undefined;
-    else if (member || box && reportsValid && alive.has(id) && (parentSentAfter(box, parent, rep) || options?.childDescendantsLive?.has(id))) status = "running";
+    else if (member || box && reportsValid && alive.has(id) && (parentSentAfter(box, parent, rep?.time) || openAfterReport || options?.childDescendantsLive?.has(id))) status = "running";
     else if (!member && alive.has(id) && options?.childDescendantsUnknown?.has(id)) status = undefined;
     else status = "resting";
     let matched = false;

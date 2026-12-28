@@ -194,19 +194,94 @@ export async function referencedChips({ agent, trigger }: Pick<Delivery, "agent"
   return sections.join("\n\n");
 }
 
-const commands = new Set("swarm compact goal plan schedule browser grill-me learn logout help clear init review model theme mcp skills plugins agents usage status bug memory cost resume fork rewind exit quit login doctor config permissions hooks context export add-dir credentials creds checkpoint undo redo new rename title".split(" "));
-export const isSlashCommand = (text: string) => /^\/[^\s/]+(?:\s|$)/u.test(text.trimStart());
+const commands = new Set("swarm compact goal plan schedule browser grill-me learn logout help clear init review model theme mcp skills plugins agents usage status bug memory cost resume fork rewind exit quit login doctor config permissions hooks context export add-dir credentials creds checkpoint undo redo new rename title teamwork boost".split(" "));
+const SLASH_CMD_RE = /(?<=^|[\s([{"'\x60])\/([A-Za-z0-9][A-Za-z0-9_-]*(?::[A-Za-z0-9_-]+)*)(?=$|[\s)\]}"'\x60]|[.,;:!?]+(?=$|[\s)\]}"'\x60]))/gu;
+const LEADING_REQUEST_CMD_RE = /^(\s*(?:@[^\s/,:;()[\]{}"'\x60]+(?:\s*\([0-9a-fA-F]{64}\))?[,:]?\s+)*)(\/[A-Za-z0-9][A-Za-z0-9_-]*(?::[A-Za-z0-9_-]+)*)(?=$|[\s)\]}"'\x60]|[.,;:!?]+(?=$|[\s)\]}"'\x60]))/u;
+const ENVELOPE_SECTION_RE = /(^<(context|mention|thread-context|conversation-context|core-memory|workspace-canvas|agent-instructions|owner-instructions|plugin-instructions|interest|new-message-arrived-while-you-were-working|referenced-folders|referenced-skills|buzz-event)(?:\s[^<>]*)?>)([\s\S]*?)(<\/\2>(?=\r?$))/gm;
+const EVENT_BODY_RE = /^(\r?\n?)(\{[^\r\n]*\})(\r?\nRequest: )("[^\r\n]*")(\r?\n?)$/;
+const EVENT_JSON_RE = /^(\r?\n?)(\{[\s\S]*\})(\r?\n?)$/;
+const quotedJson = (value: unknown) => JSON.stringify(value).replace(/</g, "\\u003c").replace(/>/g, "\\u003e");
+export const isSlashCommand = (text: string) => /^\/(?!\u2060)[^\s/]+(?:\s|$)/u.test(text.trimStart());
 export function advertisedCommands(values?: readonly string[]) {
   const names = new Set(values?.map(c => c.replace(/^\/+/, "").trim().toLowerCase()).filter(Boolean));
   return names.size ? names : undefined;
 }
 export function defuseQuotedSlashCommands(text: string, advertised?: ReadonlySet<string>) {
-  return text.replace(/(?<=^|[\s([{"'\x60])\/([A-Za-z0-9][A-Za-z0-9_-]*(?::[A-Za-z0-9_-]+)*)(?=$|[\s)\]}"'\x60]|[.,;:!?]+(?=$|[\s)\]}"'\x60]))/gu, (m, name: string) =>
+  return text.replace(SLASH_CMD_RE, (m, name: string) =>
     commands.has(name.toLowerCase()) || advertised?.has(name.toLowerCase()) ? "/\u2060" + name : m);
 }
-export function defuseSlashCommands(text: string, advertised?: ReadonlySet<string>) {
-  return text.replace(/(^<(thread-context|conversation-context|core-memory)(?:\s[^<>]*)?>)([\s\S]*?)(<\/\2>(?=\r?$))/gm,
-    (_, open: string, _s: string, body: string, close: string) => open + defuseQuotedSlashCommands(body, advertised) + close);
+function defusePlainRequest(text: string, advertised: ReadonlySet<string> | undefined, directOwner: boolean) {
+  if (!directOwner) return defuseQuotedSlashCommands(text, advertised);
+  const leading = LEADING_REQUEST_CMD_RE.exec(text);
+  return leading ? leading[0] + defuseQuotedSlashCommands(text.slice(leading[0].length), advertised) : defuseQuotedSlashCommands(text, advertised);
+}
+function defuseJsonValue(value: unknown, advertised: ReadonlySet<string> | undefined, directOwner: boolean, topLevel = false): unknown {
+  if (typeof value === "string") return defuseQuotedSlashCommands(value, advertised);
+  if (Array.isArray(value)) {
+    let changed = false;
+    const out = value.map(item => {
+      const next = defuseJsonValue(item, advertised, directOwner);
+      if (next !== item) changed = true;
+      return next;
+    });
+    return changed ? out : value;
+  }
+  const obj = fields(value);
+  if (!obj) return value;
+  let changed = false;
+  const out: Record<string, unknown> = Object.create(null);
+  for (const [k, v] of Object.entries(obj)) {
+    const next = topLevel && k === "content" && typeof v === "string"
+      ? defusePlainRequest(v, advertised, directOwner)
+      : defuseJsonValue(v, advertised, directOwner);
+    if (next !== v) changed = true;
+    out[k] = next;
+  }
+  return changed ? out : value;
+}
+function defuseRequestSlashCommands(text: string, advertised?: ReadonlySet<string>, directOwner = false) {
+  const body = EVENT_BODY_RE.exec(text);
+  if (body) {
+    try {
+      const event = fields(JSON.parse(body[2]!)), request: unknown = JSON.parse(body[4]!);
+      if (event && typeof request === "string") {
+        const nextEvent = defuseJsonValue(event, advertised, directOwner, true);
+        const nextRequest = defusePlainRequest(request, advertised, directOwner);
+        if (nextEvent === event && nextRequest === request) return text;
+        return body[1]! + (nextEvent === event ? body[2]! : quotedJson(nextEvent))
+          + body[3]! + (nextRequest === request ? body[4]! : quotedJson(nextRequest)) + body[5]!;
+      }
+    } catch (e) { if (!(e instanceof SyntaxError)) throw e; }
+  }
+  const single = EVENT_JSON_RE.exec(text);
+  if (single) {
+    try {
+      const event = fields(JSON.parse(single[2]!));
+      if (event) {
+        const nextEvent = defuseJsonValue(event, advertised, directOwner, true);
+        return nextEvent === event ? text : single[1]! + quotedJson(nextEvent) + single[3]!;
+      }
+    } catch (e) { if (!(e instanceof SyntaxError)) throw e; }
+  }
+  return defusePlainRequest(text, advertised, directOwner);
+}
+export function defuseSlashCommands(text: string, advertised?: ReadonlySet<string>, directOwner = false) {
+  let out = "", cursor = 0, handledBuzzEvent = false;
+  for (const m of text.matchAll(ENVELOPE_SECTION_RE)) {
+    const index = m.index!;
+    if (index > cursor) out += defuseQuotedSlashCommands(text.slice(cursor, index), advertised);
+    const [, open, tag, body, close] = m;
+    if (tag === "buzz-event" && !handledBuzzEvent) {
+      handledBuzzEvent = true;
+      out += open! + defuseRequestSlashCommands(body!, advertised, directOwner) + close!;
+    } else {
+      out += open! + defuseQuotedSlashCommands(body!, advertised) + close!;
+    }
+    cursor = index + m[0].length;
+  }
+  if (cursor === 0) return defuseRequestSlashCommands(text, advertised, directOwner);
+  if (cursor < text.length) out += defuseQuotedSlashCommands(text.slice(cursor), advertised);
+  return out;
 }
 export function logoutCommand(trigger: Delivery["trigger"], agent: Pick<Delivery["agent"], "name" | "pubkey" | "owner">, hasAttachments: boolean): "owner" | "not-owner" | "none" {
   if (hasAttachments) return "none";

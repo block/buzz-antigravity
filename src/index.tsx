@@ -82,7 +82,10 @@ export function apply(ctx: Context) {
   sync();
   void readiness.check();
   let unregister: unknown, lastFocusCheck = 0;
-  ctx.effect(() => readiness.onInstalled(() => runtime.onBinaryUpdated()));
+  ctx.effect(() => readiness.onInstalled(() => {
+    runtime.onBinaryUpdated();
+    account.refreshIfStale?.(readiness.snapshot().version);
+  }));
   ctx.effect(() => host.onProcessLimit?.(() => runtime.evictIdleProcess()) ?? (() => {}));
   ctx.effect(() => {
     const onFocus = () => {

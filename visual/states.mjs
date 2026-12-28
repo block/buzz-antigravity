@@ -36,7 +36,6 @@ const saveButton = (f) => button(dock(f.page()), "Save");
 const savingButton = (f) => button(dock(f.page()), "Saving…");
 const model = (f) => combobox(f, "Model");
 const refreshTranscript = (f) => button(f, "Refresh transcript");
-const transcriptSummary = (f, value) => f.locator("summary").filter({ hasText: value }).first();
 const toolSummary = (f, value) => f.locator('[data-type="tool"] summary').filter({ hasText: value }).first();
 const installButton = (d) => button(d, copy.provider.installLabel);
 const signIn = (d) => button(d, action.signIn);
@@ -269,19 +268,31 @@ export default [
     assert.equal(await p.getByRole("combobox", { name: "Conversation" }).count(), 0);
   }, { transcript: false }),
   activity("activity-one", async (f) => {
-    await text(f, "Completed"); assert.equal(await f.getByRole("article").count(), 1);
+    await f.locator('header[data-status="completed"]').first().waitFor({ state: "visible" });
+    assert.equal(await f.getByRole("article").count(), 1);
     await f.getByText("Mira Solano", { exact: true }).first().waitFor({ state: "visible" });
     await text(f, "I’ll compare the staging checks with the release checklist.");
-    await toolSummary(f, "release notes").click(); await text(f, `Changed ${workspace}/release-notes.md`);
-    await toolSummary(f, "staging checklist").click(); await f.locator("pre").getByText(`${workspace}/staging-checklist.txt`, { exact: true }).waitFor({ state: "visible" });
-    await text(f, "Preview deploy verified. Smoke checks passed.");
-    await f.locator('[data-type="message"] summary').filter({ hasText: "Posted" }).first().click();
+    const closedClusters = f.locator('details[data-type="cluster"]:not([open]) > summary');
+    while (await closedClusters.count() > 0) await closedClusters.first().click();
+    await toolSummary(f, /(?:release notes|release-notes\.md)/).click();
+    await f.getByText("Status: staging verified").first().waitFor({ state: "visible" });
+    await toolSummary(f, /(?:staging checklist|staging-checklist\.txt)/).click();
+    await f.locator("pre").getByText(`${workspace}/staging-checklist.txt`, { exact: true }).waitFor({ state: "visible" });
+    await f.getByText("Preview deploy verified. Smoke checks passed.").first().waitFor({ state: "visible" });
+    const closedPosted = f.locator('details[data-type="message"]:not([open]) > summary').filter({ hasText: "Posted" }).first();
+    if (await closedPosted.count() > 0) await closedPosted.click();
     await f.getByText(reply, { exact: true }).last().waitFor({ state: "visible" });
-  }, { target: showing("Preview deploy verified. Smoke checks passed.") }),
+  }, { target: (f) => f.getByText("Preview deploy verified. Smoke checks passed.").first() }),
   activity("activity-forty", async (f) => { await f.getByText("Staging item 40 passed.").first().waitFor({ state: "visible" }); assert.equal(await f.getByRole("article").count(), 40); }, { target: (f) => f.getByText("Staging item 40 passed.").first() }),
   activity("activity-forty-oldest", async (f) => { await f.getByText(prompt).first().waitFor({ state: "visible" }); assert.equal(await f.getByRole("article").count(), 40); }, { target: (f) => f.getByText(prompt).first() }),
   activity("activity-long", async (f) => { await toolSummary(f, longTool).click(); await text(f, longPath); await text(f, `Checked ${longPath}`); }, { target: showing(`Checked ${longPath}`) }),
-  activity("activity-steered", async (f) => { assert.equal(await f.getByRole("article").count(), 1); await transcriptSummary(f, steered).click(); await f.getByText(steered).last().waitFor({ state: "visible" }); await f.getByText(reply).first().waitFor({ state: "visible" }); }, { target: (f) => f.getByText(steered).last() }),
+  activity("activity-steered", async (f) => {
+    assert.equal(await f.getByRole("article").count(), 1);
+    const closedSteer = f.locator("details:not([open]) > summary").filter({ hasText: steered }).first();
+    if (await closedSteer.count() > 0) await closedSteer.click();
+    await f.getByText(steered).last().waitFor({ state: "visible" });
+    await f.getByText(reply).first().waitFor({ state: "visible" });
+  }, { target: (f) => f.getByText(steered).last() }),
   {
     name: "activity-working", surface: "panel", root: activityRoot("transcript"),
     setup: async ({ page }) => {
@@ -290,21 +301,35 @@ export default [
       await overview.getByText(/Working/).first().waitFor({ state: "visible" });
       const f = await openFirstTranscript(page, overview);
       await refreshTranscript(f).waitFor({ state: "visible" });
-      await text(f, "Working"); await toolSummary(f, "staging checklist").click(); await text(f, "Input");
+      await f.getByText(/Working/).first().waitFor({ state: "visible" });
+      await toolSummary(f, /(?:staging checklist|staging-checklist\.txt)/).click();
+      await text(f, "Input");
     },
-    beforeShot: async ({ page }) => { await toolSummary(activityPanel(page, "transcript"), "staging checklist").scrollIntoViewIfNeeded(); },
+    beforeShot: async ({ page }) => { await toolSummary(activityPanel(page, "transcript"), /(?:staging checklist|staging-checklist\.txt)/).scrollIntoViewIfNeeded(); },
   },
   activity("activity-stopped", async (f) => { await text(f, "Stopped"); await f.getByText(prompt).first().waitFor({ state: "visible" }); }, { target: showing("Stopped") }),
-  activity("activity-failed", async (f) => { await f.locator("header").getByText("Failed", { exact: true }).waitFor({ state: "visible" }); await toolSummary(f, "staging checklist").click(); await text(f, "The staging checklist could not be read."); }, { target: showing("The staging checklist could not be read.") }),
+  activity("activity-failed", async (f) => {
+    await f.locator("header").getByText("Failed", { exact: true }).waitFor({ state: "visible" });
+    const closedTool = f.locator('details[data-type="tool"]:not([open]) > summary').filter({ hasText: /(?:staging checklist|staging-checklist\.txt)/ }).first();
+    if (await closedTool.count() > 0) await closedTool.click();
+    await f.getByText("The staging checklist could not be read.", { exact: true }).last().waitFor({ state: "visible" });
+  }, { target: (f) => f.getByText("The staging checklist could not be read.", { exact: true }).last() }),
   activity("activity-error", async (f) => { await f.locator("header").getByText("Failed", { exact: true }).waitFor({ state: "visible" }); await text(f, serverError); }, { target: showing(serverError) }),
   activity("activity-subagent", async (f) => {
     const parent = toolSummary(f, `Subagent: ${subagentRole}`);
     await parent.waitFor({ state: "visible" }); await parent.click();
     await f.locator('[data-type="tool"] details[data-status="terminated"] > summary').filter({ hasText: subagentToolTitle }).first().click();
-    for (const s of [subagentStepText, subagentThinking, subagentError]) await f.getByText(s).first().waitFor({ state: "visible" });
+    for (const s of [subagentStepText, subagentThinking, subagentError, copy.activity.compaction, copy.activity.systemMessage]) await f.getByText(s).first().waitFor({ state: "visible" });
   }, { target: (f) => f.getByText(subagentError).first() }),
   activity("activity-swarm-long", async (f) => { await toolSummary(f, swarmAddTitle).waitFor({ state: "visible" }); await toolSummary(f, swarmPostTitle).waitFor({ state: "visible" }); }, { target: (f) => f.getByText(swarmAddTitle).first() }),
-  activity("activity-wake-cap", async (f) => { await f.getByText(wakeLimitPrompt).first().waitFor({ state: "visible" }); await transcriptSummary(f, "Plan").click(); await transcriptSummary(f, wakeLimitTitle).click(); await f.getByText(wakeLimitDescription).first().waitFor({ state: "visible" }); }, { target: (f) => f.getByText(wakeLimitDescription).first() }),
+  activity("activity-wake-cap", async (f) => {
+    await f.getByText(wakeLimitPrompt).first().waitFor({ state: "visible" });
+    const closedPlan = f.locator("details:not([open]) > summary").filter({ hasText: "Plan" }).first();
+    if (await closedPlan.count() > 0) await closedPlan.click();
+    const closedNotice = f.locator("details:not([open]) > summary").filter({ hasText: wakeLimitTitle }).first();
+    if (await closedNotice.count() > 0) await closedNotice.click();
+    await f.getByText(wakeLimitDescription).first().waitFor({ state: "visible" });
+  }, { target: (f) => f.getByText(wakeLimitDescription).first() }),
   activity("activity-reloaded", (f) => text(f, "Status unknown"), { target: showing("Status unknown") }),
   activity("activity-missing", async (p) => { await text(p, noSessionHere); await p.getByText("Earlier Lantern checklist").first().waitFor({ state: "visible" }); assert.equal(await p.getByRole("article").count(), 0); }, { open: activityFromMessage, transcript: false, target: showing(noSessionHere) }),
   threadState("thread-reply", reply),

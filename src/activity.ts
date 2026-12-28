@@ -1,7 +1,7 @@
 import { STORAGE_KEYS } from "./config";
 import { copy } from "./copy";
 import type { Diff, Json, PlanEntry, PromptSection, Step, Store, ToolStep } from "./host";
-import { boundedValue, clean, cleanToolTitle, cut, exactToolKind, extractCommandTitle, extractSearchTitle, extractToolSummary, fields,
+import { boundedValue, clean, cleanToolTitle, cut, exactToolKind, extractCommandTitle, extractSearchTitle, extractToolDiffs, extractToolSummary, fields,
   formatMcpToolName, formatWebSearchTitle, humanizeToolName, isGenericCommandTitle, isGenericMcpTitle, isGenericToolTitle,
   isMessageTool, isNativeTool, isPlaceholderToolName, isProxiedMcpTool, isQuestionTool, isSubagentTool, isSwarmTool, isWebSearchName,
   namedBuzzCall, proxiedBuzzCall, sanitizeImageText, shorterOutput, swarmTool, swarmToolTitle, tailKept, webSearchQuery, type Output } from "./tools";
@@ -23,7 +23,7 @@ export type ActivityEvent =
   | ({ type: "steer"; asked: string; sections?: PromptSection[] } & PromptAuthor)
   | { type: "posted"; text: string; messageId?: string }
   | { type: "notice"; severity: "info" | "warning" | "error"; title: string; description?: string }
-  | { type: "finish"; outcome: "done" | "stopped" | "failed"; error?: string; terminalizeSubagents?: boolean }
+  | { type: "finish"; outcome: "done" | "stopped" | "failed"; error?: string; terminalizeSubagents?: boolean; keepCommands?: boolean }
   | { type: "forget" };
 
 export const CONVERSATION_LIMIT = 30;
@@ -144,11 +144,11 @@ function pathsFrom({ locations, content, rawInput, rawOutput }: Json) {
   if (seen.size < 20 && Array.isArray(content)) for (const r of content) { if (r?.type === "diff") add(r.path); if (seen.size >= 20) break; }
   if (seen.size < 20) {
     const ri = fields(rawInput);
-    if (ri) { add(ri.path); add(ri.filePath); add(ri.file_path); }
+    if (ri) { add(ri.path); add(ri.Path); add(ri.filePath); add(ri.file_path); add(ri.AbsolutePath); add(ri.TargetFile); }
   }
   if (seen.size < 20) {
     const ro = fields(rawOutput);
-    if (ro) { add(ro.path); add(ro.filePath); add(ro.file_path); }
+    if (ro) { add(ro.path); add(ro.Path); add(ro.filePath); add(ro.file_path); add(ro.AbsolutePath); add(ro.TargetFile); }
   }
   if (seen.size) return [...seen];
 }
@@ -187,7 +187,188 @@ function presentation(step: ToolStep, name: string | undefined, title: string | 
   return { title: id && !specific ? humanizeToolName(id) : undefined };
 }
 
-type StepMeta = { code?: number; proxied?: boolean; longRunning?: boolean; question?: boolean };
+const LEAK_MARKER = "The following is a <SYSTEM_MESSAGE>";
+const LEAK_CLOSE = "</SYSTEM_MESSAGE>";
+const LEAK_INNER_TAG = "<SYSTEM_MESSAGE>";
+const LEAK_MAX_BUF = 65_536;
+const LEAK_OPENERS_WITH_NL = [
+  "\r\nuser\r\n" + LEAK_MARKER,
+  "\r\nuser\n" + LEAK_MARKER,
+  "\nuser\r\n" + LEAK_MARKER,
+  "\nuser\n" + LEAK_MARKER,
+];
+const LEAK_OPENERS_START = [
+  "user\r\n" + LEAK_MARKER,
+  "user\n" + LEAK_MARKER,
+];
+const LEAK_MAX_OPENER = LEAK_OPENERS_WITH_NL[0]!.length;
+
+function extractLeakedDescription(body: string) {
+  const inner = body.indexOf(LEAK_INNER_TAG);
+  const raw = (inner >= 0 ? body.slice(inner + LEAK_INNER_TAG.length) : body).trim();
+  if (!raw) return "";
+  if (raw.startsWith("[Message]")) {
+    const contentAt = raw.indexOf(" content=");
+    if (contentAt >= 0) return raw.slice(contentAt + 9).trim();
+  }
+  return raw;
+}
+function findLeakOpener(text: string, from: number, allowStart: boolean) {
+  let cursor = from;
+  for (;;) {
+    const markerAt = text.indexOf(LEAK_MARKER, cursor);
+    if (markerAt < 0) return;
+    let uEnd = markerAt;
+    if (uEnd > from && text.charCodeAt(uEnd - 1) === 10) {
+      uEnd--;
+      if (uEnd > from && text.charCodeAt(uEnd - 1) === 13) uEnd--;
+      const uStart = uEnd - 4;
+      if (uStart >= from && text.slice(uStart, uEnd) === "user") {
+        if (uStart === from && allowStart) return { start: uStart, end: markerAt + LEAK_MARKER.length };
+        if (uStart > from && text.charCodeAt(uStart - 1) === 10) {
+          const nlStart = uStart - 1 > from && text.charCodeAt(uStart - 2) === 13 ? uStart - 2 : uStart - 1;
+          return { start: nlStart, end: markerAt + LEAK_MARKER.length };
+        }
+      }
+    }
+    cursor = markerAt + 1;
+  }
+}
+function partialLeakPrefixAt(text: string, allowStart: boolean) {
+  const min = Math.max(0, text.length - (LEAK_MAX_OPENER - 1));
+  for (let i = min; i < text.length; i++) {
+    const ch = text.charCodeAt(i);
+    const openers = i === 0 && allowStart
+      ? (ch === 10 || ch === 13 ? LEAK_OPENERS_WITH_NL : LEAK_OPENERS_START)
+      : (ch === 10 || ch === 13 ? LEAK_OPENERS_WITH_NL : undefined);
+    if (!openers) continue;
+    const suffix = text.slice(i);
+    if (openers.some(op => suffix.length < op.length && op.startsWith(suffix))) return i;
+  }
+  return -1;
+}
+export type LeakScannerState =
+  | { mode: "text"; held: string; heldBlank: boolean; atStart: boolean; afterLeak: boolean }
+  | { mode: "block"; buf: string; total: number; tail: string; at: number };
+export const createLeakScanner = (): LeakScannerState => ({ mode: "text", held: "", heldBlank: false, atStart: true, afterLeak: false });
+export function stepLeakScanner(
+  initial: LeakScannerState,
+  chunk: string,
+  at: number,
+  openText: () => boolean,
+  onText: (text: string, stripLeadingNl: boolean) => boolean,
+  onNotice?: (body: string, noticeAt: number) => boolean,
+  maxBuf = LEAK_MAX_BUF,
+) {
+  let state = initial, rest = chunk, emitted = false;
+  while (rest.length > 0) {
+    if (state.mode === "block") {
+      const probe = state.tail + rest;
+      const closeAt = probe.indexOf(LEAK_CLOSE);
+      if (closeAt < 0) {
+        if (state.buf.length < maxBuf) state.buf += rest.slice(0, maxBuf - state.buf.length);
+        state.total += rest.length;
+        state.tail = probe.slice(-(LEAK_CLOSE.length - 1));
+        rest = "";
+        break;
+      }
+      const addLen = closeAt - state.tail.length;
+      if (addLen < 0) {
+        const keep = state.total + addLen;
+        if (keep < state.buf.length) state.buf = state.buf.slice(0, Math.max(0, keep));
+      } else if (addLen > 0 && state.buf.length < maxBuf) {
+        state.buf += rest.slice(0, Math.min(addLen, maxBuf - state.buf.length));
+      }
+      if (onNotice?.(state.buf, state.at)) emitted = true;
+      rest = probe.slice(closeAt + LEAK_CLOSE.length);
+      state = { mode: "text", held: "", heldBlank: false, atStart: true, afterLeak: true };
+      continue;
+    }
+    const { held, heldBlank, atStart, afterLeak } = state;
+    const combined = held + rest;
+    rest = "";
+    const open = findLeakOpener(combined, 0, atStart);
+    if (open) {
+      if (open.start > 0) {
+        const before = heldBlank && !openText() ? combined.slice(Math.min(held.length, open.start), open.start) : combined.slice(0, open.start);
+        if (onText(before, afterLeak)) emitted = true;
+      }
+      state = { mode: "block", buf: "", total: 0, tail: "", at };
+      rest = combined.slice(open.end);
+      continue;
+    }
+    const partialAt = partialLeakPrefixAt(combined, atStart);
+    if (partialAt < 0) {
+      const out = heldBlank && !openText() ? combined.slice(held.length) : combined;
+      if (onText(out, afterLeak)) emitted = true;
+      state = { mode: "text", held: "", heldBlank: false, atStart: !openText() && atStart && !out.trim(), afterLeak: afterLeak && !out.trim() };
+      break;
+    }
+    if (partialAt > 0) {
+      const before = heldBlank && !openText() ? combined.slice(Math.min(held.length, partialAt), partialAt) : combined.slice(0, partialAt);
+      if (onText(before, afterLeak)) emitted = true;
+      const tail = combined.slice(partialAt);
+      const blank = !openText() && !tail.trim();
+      state = { mode: "text", held: tail, heldBlank: blank, atStart: blank && atStart, afterLeak: afterLeak && !before.trim() };
+    } else {
+      const blank = !openText() && !combined.trim();
+      state = { mode: "text", held: combined, heldBlank: blank, atStart, afterLeak };
+    }
+  }
+  return { state, emitted };
+}
+
+const leakScanners = new WeakMap<Turn, LeakScannerState>();
+const hasOpenText = (steps: readonly Step[]) => {
+  const prev = steps.at(-1);
+  return prev?.kind === "text" && !prev.posted;
+};
+function pushMessageText(steps: Step[], chunk: string, at: number, stripLeadingNl: boolean) {
+  if (!chunk) return false;
+  const prev = steps.at(-1);
+  if (prev?.kind === "text" && !prev.posted) {
+    prev.text += chunk;
+    return true;
+  }
+  const normalized = stripLeadingNl ? chunk.replace(/^(?:\r?\n)+/, "") : chunk;
+  if (!normalized.trim()) return false;
+  steps.push({ kind: "text", text: normalized, at });
+  return true;
+}
+function pushLeakedNotice(steps: Step[], body: string, at: number) {
+  const desc = extractLeakedDescription(body);
+  const item = notice("info", copy.activity.systemMessage, desc || undefined, at);
+  if (!item) return false;
+  steps.push(item);
+  return true;
+}
+function feedLeakScanner(turn: Turn, chunk: string, at: number) {
+  const { state, emitted } = stepLeakScanner(
+    leakScanners.get(turn) ?? createLeakScanner(),
+    chunk,
+    at,
+    () => hasOpenText(turn.steps),
+    (text, stripLeadingNl) => pushMessageText(turn.steps, text, at, stripLeadingNl),
+    (body, noticeAt) => pushLeakedNotice(turn.steps, body, noticeAt),
+  );
+  leakScanners.set(turn, state);
+  return emitted;
+}
+function flushLeakScanner(turn: Turn, at: number, drop = false) {
+  const state = leakScanners.get(turn);
+  if (!state) return false;
+  let emitted = false;
+  if (state.mode === "block") {
+    emitted = pushLeakedNotice(turn.steps, state.buf, state.at);
+  } else if (state.held && !(state.heldBlank && !hasOpenText(turn.steps))) {
+    emitted = pushMessageText(turn.steps, state.held, at, state.afterLeak);
+  }
+  if (drop) leakScanners.delete(turn);
+  else leakScanners.set(turn, createLeakScanner());
+  return emitted;
+}
+
+type StepMeta = { code?: number; proxied?: boolean; longRunning?: boolean; question?: boolean; nativeDiffs?: boolean; toolName?: string };
 const stepMeta = new WeakMap<ToolStep, StepMeta>();
 const metaFor = (step: ToolStep) => {
   let meta = stepMeta.get(step);
@@ -204,13 +385,14 @@ const terminalStatus: Record<TerminalOutcome, "completed" | "cancelled" | "faile
 };
 const isActiveTool = (s: Step): s is ToolStep =>
   s.kind === "tool" && (s.status === "pending" || s.status === "in_progress" || s.status === "running");
-function terminalizeSteps(turn: Turn, outcome: TerminalOutcome, at?: number, terminalizeSubagents = false) {
+function terminalizeSteps(turn: Turn, outcome: TerminalOutcome, at?: number, terminalizeSubagents = false, keepCommands = false) {
   const status = terminalStatus[outcome];
   for (const s of turn.steps) {
     if (!isActiveTool(s)) continue;
     const meta = stepMeta.get(s), isMcp = !!(s.mcp || meta?.proxied);
     if (outcome === "done" && !isMcp && (s.subagent || s.swarm || s.toolKind === "execute" || meta?.longRunning || meta?.question)) continue;
     if ((outcome === "stopped" || outcome === "failed") && !terminalizeSubagents && !isMcp && (s.subagent || s.swarm)) continue;
+    if (outcome === "failed" && keepCommands && !isMcp && s.toolKind === "execute") continue;
     s.status = status;
     if (at !== undefined) s.completedAt ??= at;
   }
@@ -220,16 +402,26 @@ const planSteps = new WeakMap<Turn, PlanStep>();
 const settledJson = new WeakMap<Turn, string>();
 function append(turn: Turn, tools: Map<string, ToolStep>, data: Json, at: number) {
   const { sessionUpdate: kind, content, rawInput } = data, { steps } = turn;
-  const get = (id: string, name: string) => {
+  const get = (id: string, name: string, fresh = false) => {
     let step = tools.get(id);
-    if (!step) { step = { kind: "tool", id, name, status: "pending", at }; tools.set(id, step); steps.push(step); }
+    if (!step || fresh && settled.has(step.status)) {
+      const occ = step ? (step.occ ?? 0) + 1 : undefined;
+      step = { kind: "tool", id, ...(occ !== undefined && { occ }), name, status: "pending", at };
+      tools.set(id, step);
+      steps.push(step);
+    }
     return step;
   };
-  if (kind === "agent_thought_chunk" || kind === "agent_message_chunk") {
+  if (kind === "agent_message_chunk") {
     if (!isText(content) || !content.text) return false;
-    const type = kind === "agent_thought_chunk" ? "thought" : "text", prev = steps.at(-1);
-    if (prev?.kind === type && !("posted" in prev && prev.posted)) prev.text += content.text;
-    else if (content.text.trim()) steps.push({ kind: type, text: content.text, at });
+    return feedLeakScanner(turn, content.text, at);
+  }
+  if (kind === "agent_thought_chunk") {
+    if (!isText(content) || !content.text) return false;
+    flushLeakScanner(turn, at);
+    const prev = steps.at(-1);
+    if (prev?.kind === "thought") prev.text += content.text;
+    else if (content.text.trim()) steps.push({ kind: "thought", text: content.text, at });
     else return false;
     return true;
   }
@@ -239,6 +431,7 @@ function append(turn: Turn, tools: Map<string, ToolStep>, data: Json, at: number
     return true;
   }
   if (kind === "notice") {
+    flushLeakScanner(turn, at);
     const item = notice(data.severity, data.title, data.description, at);
     if (!item) return false;
     steps.push(item);
@@ -246,6 +439,7 @@ function append(turn: Turn, tools: Map<string, ToolStep>, data: Json, at: number
   }
   if (kind === "plan" || kind === "plan_update") {
     if (!Array.isArray(data.entries)) return false;
+    flushLeakScanner(turn, at);
     const entries: PlanEntry[] = data.entries.flatMap(r => {
       const c = r && typeof r === "object" ? bound(r.content, 1024) : "";
       return c ? [{ content: c, status: bound(r.status, 64) || "pending" }] : [];
@@ -260,6 +454,7 @@ function append(turn: Turn, tools: Map<string, ToolStep>, data: Json, at: number
   }
   if (kind === "compaction_update" || kind === "compaction_summary_chunk") {
     if (typeof data.compactionId !== "string" || !data.compactionId) return false;
+    flushLeakScanner(turn, at);
     const step = get("compaction:" + data.compactionId, copy.activity.compaction);
     if (kind === "compaction_summary_chunk") {
       step.status = "in_progress";
@@ -274,12 +469,15 @@ function append(turn: Turn, tools: Map<string, ToolStep>, data: Json, at: number
     return true;
   }
   if (kind !== "tool_call" && kind !== "tool_call_update" || typeof data.toolCallId !== "string" || !data.toolCallId) return false;
-  const step = get(data.toolCallId, copy.activity.tool);
+  flushLeakScanner(turn, at);
+  const step = get(data.toolCallId, copy.activity.tool, kind === "tool_call");
   const name = trim(data.name), title = trim(data.title), rawKind = trim(data.kind);
   const command = extractCommandTitle(rawInput, data.rawOutput), previous = step.toolKind;
   const inferred = rawKind ?? previous ?? (command ? "execute" : exactToolKind(name ?? title ?? ""));
   if (inferred) step.toolKind = inferred;
   const meta = metaFor(step);
+  if (name) meta.toolName = name;
+  else if (!meta.toolName && title) meta.toolName = title;
   if (data._meta?.is_mcp_tool_call === true) step.mcp = true;
   if (isProxiedMcpTool(name, title) ||
     typeof rawInput?.ServerName === "string" && rawInput.ServerName.trim() &&
@@ -315,7 +513,20 @@ function append(turn: Turn, tools: Map<string, ToolStep>, data: Json, at: number
   const paths = pathsFrom(data);
   if (paths?.length) step.paths = paths; else if (paths) delete step.paths;
   const parsed = Array.isArray(content) && content.length ? renderContent(content) : undefined;
-  if (parsed?.diffs.length) step.diffs = parsed.diffs;
+  if (parsed?.diffs.length) {
+    step.diffs = parsed.diffs;
+    meta.nativeDiffs = true;
+  } else if (!meta.nativeDiffs && rawInput !== undefined) {
+    const toolName = name ?? meta.toolName ?? title ?? "";
+    const fallback = extractToolDiffs(toolName, rawInput)
+      ?? (!externalMcp && step.toolKind === "edit"
+        ? extractToolDiffs(
+          /^write\b/i.test(toolName) || fields(rawInput)?.EmptyFile === true ? "write_file" : "edit_file",
+          rawInput,
+        )
+        : undefined);
+    if (fallback?.length) step.diffs = fallback;
+  }
   const result = displayOutput(data, step.toolKind, parsed?.output);
   if (result) { step.result = result.text; if (result.cut) step.outputCut = true; else delete step.outputCut; }
   if (step.toolKind === "execute" && step.status === "completed" && meta.code === undefined && step.result && TEXT_EXIT_FAILURE_RE.test(step.result)) {
@@ -740,6 +951,7 @@ function createActivity(store?: Store) {
         if (!turn || event.type !== "notice" && turn.outcome !== "working") return;
         switch (event.type) {
           case "notice": {
+            flushLeakScanner(turn, at);
             const step = notice(event.severity, event.title, event.description, at);
             if (!step) return;
             turn.steps.push(step);
@@ -749,8 +961,12 @@ function createActivity(store?: Store) {
           case "session": turn.nativeSessionId = event.id; break;
           case "prompt": if (!event.sections.length) return; turn.sections = event.sections; break;
           case "update": if (!append(turn, tools.get(turn)!, event.data, at)) return; break;
-          case "steer": turn.steps.push({ kind: "asked", text: event.asked, at, ...author(event), ...(event.sections?.length && { sections: event.sections }) }); break;
+          case "steer":
+            flushLeakScanner(turn, at);
+            turn.steps.push({ kind: "asked", text: event.asked, at, ...author(event), ...(event.sections?.length && { sections: event.sections }) });
+            break;
           case "posted": {
+            flushLeakScanner(turn, at);
             const text = event.text.trim(), last = turn.steps.at(-1);
             if (!text) return;
             if (last?.kind === "text" && !last.posted && last.text.trim() === text) {
@@ -760,7 +976,8 @@ function createActivity(store?: Store) {
             break;
           }
           case "finish": {
-            terminalizeSteps(turn, event.outcome, at, event.terminalizeSubagents === true);
+            flushLeakScanner(turn, at, true);
+            terminalizeSteps(turn, event.outcome, at, event.terminalizeSubagents === true, event.keepCommands === true);
             turn.outcome = event.outcome;
             turn.endedAt = at;
             const error = bound(event.error, 4096);

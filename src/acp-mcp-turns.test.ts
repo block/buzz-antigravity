@@ -2,7 +2,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { Account } from "./account";
 import { createAcp, ProcessExited } from "./acp";
 import { createStore } from "./config";
+import { copy } from "./copy";
 import { apply } from "./index";
+import { createTurnMachine, scheduleSleepAware } from "./turn";
 import {
   ACTIVITY_KEY, ALWAYS_LISTED, type AnyRec, createBuzzHost, createMemoryAgentStore, defaultUpstreamTools,
   enc, encodeErrorStepPayload, encodeLaunchedChildPayload, endTurn, flush, gate, MODELS_KEY, onPrompt, outcomeRow, resetDomEnv, seedSignedIn, toolCall, toolUpd, upd, useFakeClock, withHost,
@@ -658,7 +660,15 @@ const v403 = (url: string) => outcomeRow(JSON.stringify({ error: { code: 403, st
     localStorage.clear(); seedSignedIn();
     await withHost(apply, { agyOptions: { onFrame: (f: AnyRec, ctx: AnyRec) => (f.method === "session/new" ? (ctx.emit({ id: f.id, error: { code: -32000, message: "Unauth" } }), true) : false) } }, async (h) => {
       await h.type.provider.check();
-      expect([(await h.runTurn("reauth-cap")).ok, h.agy.frames.filter((f) => f.method === "authenticate").length, h.type.provider.snapshot().readiness]).toEqual([false, 2, "attention"]);
+      const r = await h.runTurn("reauth-cap");
+      expect([
+        r.ok,
+        Boolean(r.signedOut),
+        h.agy.frames.filter((f: AnyRec) => f.method === "authenticate").length,
+        h.agy.spawns.length,
+        h.agy.spawns[1].args.some((a: string) => a.endsWith("-helper")),
+        h.type.provider.snapshot().readiness,
+      ]).toEqual([false, false, 3, 2, true, "ready"]);
     });
     localStorage.clear(); seedSignedIn();
     const err404 = (max: number) => outcomeRow("Error 404, Message: model endpoint transient, Status: NOT_FOUND", max, 17);
@@ -2848,11 +2858,26 @@ const v403 = (url: string) => outcomeRow(JSON.stringify({ error: { code: 403, st
       expect((await h.runTurn("merge-models")).ok).toBe(true);
       const learned = JSON.parse(h.store!.get(MODELS_KEY) ?? "{}").models as AnyRec[];
       expect(learned.map((m) => [m.id, m.label]).sort((a, b) => a[0].localeCompare(b[0]))).toEqual([
-        ["gemini-deep", "Gemini Deep"],
         ["gemini-fast", "Gemini Fast v2"],
         ["gemini-ultra", "Gemini Ultra"],
       ]);
       expect(learned.find((m) => m.id === "gemini-fast")?.efforts?.map((e: AnyRec) => e.id)).toEqual(["low", "high", "max"]);
+
+      const sid = h.agy.promptFrames[0].params.sessionId, sp = h.agy.spawns[0];
+      upd(sp, sid, { sessionUpdate: "config_option_update", configOptions: [{ id: "model", category: "model", currentValue: "", options: [] }] });
+      await flush(10);
+      expect(JSON.parse(h.store!.get(MODELS_KEY) ?? "{}").models.map((m: AnyRec) => m.id).sort()).toEqual(["gemini-fast", "gemini-ultra"]);
+
+      upd(sp, sid, {
+        sessionUpdate: "config_option_update",
+        configOptions: [{ id: "model", category: "model", currentValue: "gemini-fast", options: [{ value: "gemini-fast", name: "Gemini Fast v3" }, { value: "gemini-ultra", name: "Gemini Ultra" }] }],
+      });
+      await flush(10);
+      const degraded = JSON.parse(h.store!.get(MODELS_KEY) ?? "{}").models as AnyRec[];
+      expect([
+        degraded.find((m) => m.id === "gemini-fast")?.label,
+        degraded.find((m) => m.id === "gemini-fast")?.efforts?.map((e: AnyRec) => e.id),
+      ]).toEqual(["Gemini Fast v3", ["low", "high", "max"]]);
 
       h.agy.state.models = [{ id: "gemini-fast", label: "Gemini Fast Only", efforts: [{ id: "low", label: "Low" }] }];
       const acc = new Account({
@@ -3275,18 +3300,80 @@ const v403 = (url: string) => outcomeRow(JSON.stringify({ error: { code: 403, st
       expect([r.ok, h.agy.spawns.length]).toEqual([true, 1]);
     });
 
+    const isHelper = (ctx: AnyRec) => ctx.spawn.args.some((a: string) => a.endsWith("-helper"));
+    const keyringOutageLog = "LOG\nI0415 12:00:00.000000 12345 server.go:90] ACP Request received: authenticate\nI0415 12:00:00.100000 12345 keyring.go:100] keyringAuth: loaded token\nW0415 12:00:01.000000 12345 keyring.go:142] keyringAuth: token validation failed due to network error: dial tcp: i/o timeout\n";
+    for (const [label, helperErr, helperOffline, expected] of [
+      ["reauth-helper-signed-in", undefined, false, [false, false, false, "ready", "Antigravity couldn't sign in."]],
+      ["reauth-helper-inconclusive", { code: -32603, message: "Helper busy" }, false, [false, false, false, "ready", "Antigravity couldn't sign in."]],
+      ["reauth-helper-signed-out", { code: -32000, message: "Unauth" }, false, [false, true, false, "attention", "Sign in to Antigravity"]],
+      ["reauth-helper-offline", { code: -32000, message: "Unauth" }, true, [false, false, true, "ready", copy.error.authOffline]],
+    ] as const) {
+      seedSignedIn();
+      let primaryAuth = 0;
+      await withHost(apply, {
+        agentStorage: sharedStore,
+        ...(helperOffline && {
+          commandHandlers: {
+            "setup-folder": async (i?: string) => (i?.startsWith("crash-log\nhelper/") ? keyringOutageLog : i?.startsWith("children\n") ? "absent\n" : i === "new\n" ? "/tmp/buzz-antigravity-setup-Hlp12345\n" : ""),
+          },
+        }),
+        agyOptions: {
+          onFrame: (f: AnyRec, ctx: AnyRec) => {
+            if (isHelper(ctx) && f.method === "authenticate" && helperErr) {
+              ctx.emit({ id: f.id, error: helperErr });
+              return true;
+            }
+            if (!isHelper(ctx) && f.method === "session/resume") {
+              ctx.emit({ id: f.id, error: { code: -32000, message: "Unauth" } });
+              return true;
+            }
+            if (!isHelper(ctx) && f.method === "authenticate" && ++primaryAuth === 2) {
+              ctx.emit({ id: f.id, error: { code: -32603, message: "Internal error", data: { detail: "auth backend rejected" } } });
+              return true;
+            }
+            return false;
+          },
+        },
+      }, async (h) => {
+        await h.waitForProvider((s) => s.readiness === "ready");
+        const r = await h.runTurn(label);
+        const out = h.replies.join("\n") + (r.error ?? "");
+        expect([r.ok, !!r.signedOut, !!r.connectionLost, h.type.provider.snapshot().readiness, out.includes(expected[4]), out.includes("auth backend rejected")]).toEqual([
+          expected[0], expected[1], expected[2], expected[3], true, false,
+        ]);
+      });
+    }
+
     seedSignedIn();
-    let authCalls = 0;
+    let reauthOfflineCalls = 0;
+    await withHost(apply, {
+      agentStorage: sharedStore,
+      commandHandlers: {
+        "setup-folder": async (i?: string) => (i?.startsWith("crash-log\n") ? keyringOutageLog : i?.startsWith("children\n") ? "absent\n" : i === "new\n" ? "/tmp/buzz-antigravity-setup-Reo12345\n" : ""),
+      },
+      agyOptions: {
+        onFrame: (f: AnyRec, ctx: AnyRec) => {
+          if (f.method === "session/resume") { ctx.emit({ id: f.id, error: { code: -32000, message: "Unauth" } }); return true; }
+          if (f.method === "authenticate" && ++reauthOfflineCalls === 2) { ctx.emit({ id: f.id, error: { code: -32000, message: "Unauth" } }); return true; }
+          return false;
+        },
+      },
+    }, async (h) => {
+      await h.waitForProvider((s) => s.readiness === "ready");
+      const r = await h.runTurn("reauth-primary-offline");
+      const out = h.replies.join("\n") + (r.error ?? "");
+      expect([r.ok, !!r.signedOut, !!r.connectionLost, h.type.provider.snapshot().readiness, out.includes(copy.error.authOffline)]).toEqual([false, false, true, "ready", true]);
+    });
+
+    seedSignedIn();
+    let reauthVerCalls = 0;
     await withHost(apply, {
       agentStorage: sharedStore,
       agyOptions: {
         onFrame: (f: AnyRec, ctx: AnyRec) => {
-          if (f.method === "session/resume") {
-            ctx.emit({ id: f.id, error: { code: -32000, message: "Unauth" } });
-            return true;
-          }
-          if (f.method === "authenticate" && ++authCalls === 2) {
-            ctx.emit({ id: f.id, error: { code: -32603, message: "Internal error", data: { detail: "auth backend rejected" } } });
+          if (f.method === "session/resume") { ctx.emit({ id: f.id, error: { code: -32000, message: "Unauth" } }); return true; }
+          if (f.method === "authenticate" && ++reauthVerCalls === 2) {
+            ctx.emit({ id: f.id, error: { code: -32603, message: "Internal error", data: { error: { code: 403, status: "PERMISSION_DENIED", details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", domain: "cloudcode-pa.googleapis.com", reason: "VALIDATION_REQUIRED", metadata: { validation_url: "https://accounts.google.com/signin/continue?sarp=1" } }] } } } });
             return true;
           }
           return false;
@@ -3294,9 +3381,51 @@ const v403 = (url: string) => outcomeRow(JSON.stringify({ error: { code: 403, st
       },
     }, async (h) => {
       await h.waitForProvider((s) => s.readiness === "ready");
-      const r = await h.runTurn("reauth-acp-fail");
-      expect([r.ok, !!r.signedOut, h.type.provider.snapshot().readiness]).toEqual([false, true, "attention"]);
+      const r = await h.runTurn("reauth-verification");
+      const out = h.replies.join("\n") + (r.error ?? "");
+      expect([r.ok, !!r.signedOut, /Verify your Google account in \[Antigravity settings\]\(buzz:\/\/settings/.test(out), h.type.provider.snapshot().readiness]).toEqual([false, false, true, "ready"]);
     });
+
+    for (const [confirmSignOut, expectedSignedOut, expectedReadiness] of [[false, false, "ready"], [true, true, "attention"]] as const) {
+      localStorage.clear(); seedSignedIn();
+      await withHost(apply, {
+        agyOptions: {
+          onFrame: (f: AnyRec, ctx: AnyRec) => {
+            if (isHelper(ctx) && f.method === "authenticate" && confirmSignOut) { ctx.emit({ id: f.id, error: { code: -32000, message: "Unauth" } }); return true; }
+            if (f.method === "session/prompt") { ctx.emit({ id: f.id, error: { code: -32000, message: "Unauth" } }); return true; }
+            return false;
+          },
+        },
+      }, async (h) => {
+        await h.waitForProvider((s) => s.readiness === "ready");
+        const r = await h.runTurn(`prompt-unauth-${confirmSignOut}`);
+        expect([r.ok, !!r.signedOut, h.type.provider.snapshot().readiness, h.agy.spawns.some((s) => s.args.some((a: string) => a.endsWith("-helper")))]).toEqual([false, expectedSignedOut, expectedReadiness, true]);
+      });
+
+      localStorage.clear(); seedSignedIn();
+      await withHost(apply, {
+        agyOptions: {
+          hold: true,
+          onFrame: (f: AnyRec, ctx: AnyRec) => {
+            if (isHelper(ctx) && f.method === "authenticate" && confirmSignOut) { ctx.emit({ id: f.id, error: { code: -32000, message: "Unauth" } }); return true; }
+            return false;
+          },
+        },
+      }, async (h) => {
+        await h.waitForProvider((s) => s.readiness === "ready");
+        const d1 = h.makeDelivery("steer-base"), p1 = h.type.run(d1.delivery);
+        await h.agy.waitForPrompt(1); await flush();
+        const d2 = h.makeDelivery("steer-unauth"), p2 = h.type.run(d2.delivery);
+        await h.agy.waitForPrompt(2); await flush();
+        const sp = h.agy.spawns[0];
+        const f1 = sp.heldPrompts.shift(), f2 = sp.heldPrompts.shift();
+        sp.emit({ id: f2.id, error: { code: -32000, message: "Unauth" } });
+        sp.emit({ id: f1.id, result: { stopReason: "end_turn" } });
+        await Promise.all([p1, p2]);
+        const r2 = await d2.done();
+        expect([r2.ok, !!r2.signedOut, h.type.provider.snapshot().readiness, h.agy.spawns.some((s) => s.args.some((a: string) => a.endsWith("-helper")))]).toEqual([false, expectedSignedOut, expectedReadiness, true]);
+      });
+    }
 
     seedSignedIn();
     let authCalls2 = 0;
@@ -3473,5 +3602,826 @@ const v403 = (url: string) => outcomeRow(JSON.stringify({ error: { code: 403, st
         expect(h.replies).toHaveLength(1);
       });
     } finally { clock.restore(); }
+  });
+
+  it("propagates connectionLost only on transport failures and preserves warm slot + detachable commands on reusable quota/ACP errors", async () => {
+    seedSignedIn();
+    let lc = 0;
+    await withHost(apply, {
+      commandHandlers: {
+        "session-log": async () => (++lc === 1 ? "431\nnosteps\n" : `431\n${JSON.stringify([{ max: 3, type: 17, status: null, payload: encodeErrorStepPayload("request failed: stream idle timeout"), reached: 0 }])}`),
+      },
+    }, async (h) => {
+      const rNet = await h.runTurn("stream-idle-conn-lost");
+      expect([rNet.ok, rNet.connectionLost, Boolean(rNet.signedOut)]).toEqual([false, true, false]);
+    });
+
+    localStorage.clear(); seedSignedIn();
+    await withHost(apply, {
+      agyOptions: { hold: true },
+    }, async (h) => {
+      const d = h.makeDelivery("mcp-drop"), p = h.type.run(d.delivery);
+      await h.agy.waitForPrompt(1);
+      h.mcp.close(h.mcp.latestUrl());
+      await p;
+      const rDrop = await d.done();
+      expect([rDrop.ok, rDrop.connectionLost, Boolean(rDrop.signedOut)]).toEqual([false, true, false]);
+    });
+
+    localStorage.clear(); seedSignedIn();
+    let quotaCalls = 0;
+    const resetsAt = new Date(Date.now() + 3_600_000).toISOString();
+    await withHost(apply, {
+      supportsGuardedWake: true,
+      agyOptions: {
+        onFrame: onPrompt((f, ctx) => {
+          quotaCalls++;
+          if (quotaCalls === 1) {
+            toolCall(ctx, f.params.sessionId, "cmd-quota", "run_command", { kind: "execute", status: "in_progress", rawInput: { CommandLine: "long-job" } });
+            ctx.emit({ id: f.id, error: { code: -32003, message: "QuotaExceeded", data: { resetsAt } } });
+            return;
+          }
+          endTurn(ctx, f);
+        }),
+      },
+    }, async (h) => {
+      const r1 = await h.runTurn("acp-quota-cmd");
+      const out1 = h.replies.join("\n") + (r1.error ?? "");
+      const sp = h.agy.spawns[0];
+      const failedCmd = h.activityRows().flatMap((row: AnyRec) => row[2] ?? []).flatMap((t: AnyRec) => t.steps ?? []).some((s: AnyRec) => s.id === "cmd-quota" && s.status === "failed");
+      expect([
+        r1.ok,
+        Boolean(r1.connectionLost),
+        Boolean(r1.signedOut),
+        /usage limit\. Try again after /i.test(out1),
+        sp.killed + sp.ended,
+        failedCmd,
+      ]).toEqual([false, false, false, true, 0, false]);
+
+      const r2 = await h.runTurn("after-acp-quota");
+      expect([r2.ok, h.agy.spawns.length, h.agy.frames.filter((f) => f.method === "session/new").length]).toEqual([true, 1, 1]);
+    });
+
+    localStorage.clear(); seedSignedIn();
+    let reuseQuotaCalls = 0;
+    await withHost(apply, {
+      supportsGuardedWake: true,
+      agyOptions: {
+        onFrame: onPrompt((f, ctx) => {
+          reuseQuotaCalls++;
+          if (reuseQuotaCalls === 1) {
+            toolCall(ctx, f.params.sessionId, "shared-id", "mcp_buzz_read", { kind: "other", status: "in_progress", _meta: { is_mcp_tool_call: true } });
+            toolUpd(ctx, f.params.sessionId, "shared-id", "completed", { _meta: { is_mcp_tool_call: true } });
+            toolCall(ctx, f.params.sessionId, "shared-id", "run_command", { kind: "execute", status: "in_progress", rawInput: { CommandLine: "long-job" } });
+            ctx.emit({ id: f.id, error: { code: -32003, message: "QuotaExceeded", data: { resetsAt } } });
+            return;
+          }
+          endTurn(ctx, f);
+        }),
+      },
+    }, async (h) => {
+      const r1 = await h.runTurn("reused-id-quota");
+      const steps = h.activityRows().flatMap((row: AnyRec) => row[2] ?? []).flatMap((t: AnyRec) => t.steps ?? []).filter((s: AnyRec) => s.id === "shared-id");
+      expect([
+        r1.ok,
+        h.agy.spawns[0].killed + h.agy.spawns[0].ended,
+        steps.map((s: AnyRec) => [s.status, Boolean(s.mcp), s.occ]),
+      ]).toEqual([false, 0, [["completed", true, undefined], ["in_progress", false, 1]]]);
+      const r2 = await h.runTurn("after-reused-id-quota");
+      expect([r2.ok, h.agy.spawns.length]).toEqual([true, 1]);
+    });
+
+    localStorage.clear(); seedSignedIn();
+    let stepQuota = 0;
+    await withHost(apply, {
+      supportsGuardedWake: true,
+      commandHandlers: {
+        "session-log": async () => (++stepQuota === 1 ? "431\nnosteps\n" : outcomeRow("RESOURCE_EXHAUSTED: quota exceeded, retryDelay: 42s")),
+      },
+      agyOptions: {
+        onFrame: onPrompt((f, ctx) => {
+          if (stepQuota <= 1) toolCall(ctx, f.params.sessionId, "cmd-step-q", "run_command", { kind: "execute", status: "in_progress", rawInput: { CommandLine: "build" } });
+          endTurn(ctx, f);
+        }),
+      },
+    }, async (h) => {
+      const r1 = await h.runTurn("step-quota-cmd");
+      const failedCmd = h.activityRows().flatMap((row: AnyRec) => row[2] ?? []).flatMap((t: AnyRec) => t.steps ?? []).some((s: AnyRec) => s.id === "cmd-step-q" && s.status === "failed");
+      expect([r1.ok, Boolean(r1.connectionLost), h.agy.spawns[0].killed + h.agy.spawns[0].ended, failedCmd]).toEqual([false, false, 0, false]);
+      const r2 = await h.runTurn("after-step-quota");
+      expect([r2.ok, h.agy.spawns.length, h.agy.frames.filter((f) => f.method === "session/new").length]).toEqual([true, 1, 1]);
+    });
+  });
+
+  it("handles mid-turn 401 awaiting_resume sleep-aware retry, transcript fallback, Stop/steer cancellation & immediate INCOMPLETE_TOOL_CALL retry", async () => {
+    const clock = useFakeClock();
+    const row401 = (max: number, completed: 0 | 1 | null = null) => `431\n${JSON.stringify([{
+      max, type: 17, status: null, payload: encodeErrorStepPayload("Error 401, Message: UNAUTHENTICATED: token expired, Status: UNAUTHENTICATED"), reached: 1,
+      completed,
+    }])}`;
+    try {
+      seedSignedIn();
+      let c1 = 0;
+      await withHost(apply, {
+        commandHandlers: {
+          "session-log": async () => (++c1 === 1 ? "431\nnosteps\n" : c1 === 2 ? row401(3, 1) : `431\n${JSON.stringify([{ max: 5, type: 15, status: 3, payload: null, reached: 1, completed: 1 }])}`),
+        },
+      }, async (h) => {
+        const d = h.makeDelivery("auth-401-retry"), p = h.type.run(d.delivery);
+        await h.agy.waitForPrompt(1); await flush(20);
+        expect(h.activityText()).toContain(copy.activity.retryingAuth);
+        clock.shift(10 * 60_000);
+        await clock.advance(30_000);
+        expect(h.agy.promptFrames).toHaveLength(1);
+        await clock.advance(35_000);
+        await p;
+        expect([
+          (await d.done()).ok,
+          h.agy.promptFrames.length,
+          h.agy.promptFrames[1]?.params.prompt[0]?.text,
+        ]).toEqual([true, 2, "continue"]);
+      });
+
+      localStorage.clear(); seedSignedIn();
+      const prof = "/home/tester/.local/state/buzz-antigravity";
+      const trDone = `${JSON.stringify({ step_index: 2, type: "PLANNER_RESPONSE", status: "DONE", content: "partial" })}\n`;
+      let c2 = 0;
+      await withHost(apply, {
+        profilePath: prof,
+        commandHandlers: {
+          "session-log": async () => (++c2 === 1 ? "431\nnosteps\n" : c2 === 2 ? row401(3, null) : `431\n${JSON.stringify([{ max: 5, type: 15, status: 3, payload: null, reached: 1, completed: null }])}`),
+          "session-files": async () => `R ${prof}/antigravity-acp\nT ${enc(trDone).length}\n${trDone}`,
+        },
+      }, async (h) => {
+        const d = h.makeDelivery("auth-401-transcript-fallback"), p = h.type.run(d.delivery);
+        await h.agy.waitForPrompt(1); await flush(20);
+        await clock.advance(65_000);
+        await p;
+        expect([(await d.done()).ok, h.agy.promptFrames.length, h.agy.promptFrames[1]?.params.prompt[0]?.text]).toEqual([true, 2, "continue"]);
+      });
+
+      localStorage.clear(); seedSignedIn();
+      const trPriorOnly = `${JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", content: "prior" })}\n`;
+      let c2b = 0;
+      await withHost(apply, {
+        profilePath: prof,
+        commandHandlers: {
+          "session-log": async () => (++c2b === 1 ? `431\n${JSON.stringify([{ max: 1, type: 15, status: null, payload: null, reached: 1, completed: null }])}` : row401(3, null)),
+          "session-files": async () => `R ${prof}/antigravity-acp\nT ${enc(trPriorOnly).length}\n${trPriorOnly}`,
+        },
+      }, async (h) => {
+        const r = await h.runTurn("auth-401-legacy-prior-only");
+        expect([r.ok, h.agy.promptFrames.length]).toEqual([false, 1]);
+      });
+
+      localStorage.clear(); seedSignedIn();
+      let c3 = 0;
+      await withHost(apply, {
+        commandHandlers: {
+          "session-log": async () => (++c3 === 1 ? "431\nnosteps\n" : row401(3, 0)),
+        },
+      }, async (h) => {
+        const r = await h.runTurn("auth-401-incomplete");
+        expect([r.ok, h.agy.promptFrames.length]).toEqual([false, 1]);
+      });
+
+      localStorage.clear(); seedSignedIn();
+      let c4 = 0;
+      await withHost(apply, {
+        commandHandlers: {
+          "session-log": async () => (++c4 === 1 ? "431\nnosteps\n" : row401(3, 1)),
+        },
+      }, async (h) => {
+        const d = h.makeDelivery("auth-401-stop"), p = h.type.run(d.delivery);
+        await h.agy.waitForPrompt(1); await flush(20);
+        d.stop();
+        await p;
+        await clock.advance(65_000);
+        expect([(await d.done()).stopped, h.agy.promptFrames.length]).toEqual([true, 1]);
+      });
+
+      localStorage.clear(); seedSignedIn();
+      let c5 = 0;
+      await withHost(apply, {
+        commandHandlers: {
+          "session-log": async () => (++c5 === 1 ? "431\nnosteps\n" : c5 === 2 ? row401(3, 1) : `431\n${JSON.stringify([{ max: 6, type: 15, status: 3, payload: null, reached: 1, completed: 1 }])}`),
+        },
+      }, async (h) => {
+        const d1 = h.makeDelivery("auth-401-steer-base"), p1 = h.type.run(d1.delivery);
+        await h.agy.waitForPrompt(1); await flush(20);
+        const d2 = h.makeDelivery("fresh-human-steer"), p2 = h.type.run(d2.delivery);
+        await Promise.all([p1, p2]);
+        await clock.advance(65_000);
+        expect([
+          (await d1.done()).ok,
+          (await d2.done()).ok,
+          h.agy.promptFrames.length,
+          h.agy.promptFrames.some((f) => f.params.prompt[0]?.text === "continue"),
+        ]).toEqual([true, true, 2, false]);
+      });
+
+      localStorage.clear(); seedSignedIn();
+      let c6 = 0;
+      await withHost(apply, {
+        commandHandlers: {
+          "session-log": async () => (++c6 === 1 ? "431\nnosteps\n" : c6 === 2 ? outcomeRow("expected tool step at index 4, got CORTEX_STEP_TYPE_UNSPECIFIED") : `431\n${JSON.stringify([{ max: 5, type: 15, status: 3, payload: null, reached: 1, completed: 1 }])}`),
+        },
+      }, async (h) => {
+        const r = await h.runTurn("incomplete-tool-call");
+        expect([r.ok, h.agy.promptFrames.length, h.agy.promptFrames[1]?.params.prompt[0]?.text]).toEqual([true, 2, "continue"]);
+      });
+    } finally { clock.restore(); }
+  });
+
+  it("binds model once per session while allowing permissions, filters stale inbox by turnPromptSentAt & skips ADC age recycle on agy >=1.6.2", async () => {
+    seedSignedIn();
+    const permReplies = new Map<number, AnyRec>();
+    let setCalls = 0;
+    const holdSet = gate<void>(), setSeen = gate<void>();
+    await withHost(apply, {
+      agyOptions: {
+        onFrame: (f: AnyRec, ctx: AnyRec) => {
+          if (f.id === 801) { permReplies.set(801, f); return true; }
+          if (f.method === "session/set_config_option" && f.params.configId === "model" && ++setCalls === 1) {
+            setSeen.resolve();
+            ctx.emit({ id: 801, method: "session/request_permission", params: { sessionId: f.params.sessionId, toolCall: { toolCallId: "perm-apply" }, options: [{ optionId: "once", kind: "allow_once" }] } });
+            void holdSet.promise.then(() => {
+              ctx.emit({ id: f.id, result: { configOptions: [
+                { id: "model", category: "model", currentValue: "gemini-fast", options: [{ value: "gemini-fast", name: "Gemini Fast" }, { value: "gemini-deep", name: "Gemini Deep" }] },
+              ] } });
+            });
+            return true;
+          }
+          return false;
+        },
+      },
+    }, async (h) => {
+      const p1 = h.runTurn("bind-1", { config: { model: "gemini-fast" } });
+      await setSeen.promise; await flush(10);
+      expect(permReplies.get(801)?.result?.outcome?.optionId).toBe("once");
+      holdSet.resolve();
+      expect((await p1).ok).toBe(true);
+      expect((await h.runTurn("bind-2-warm", { config: { model: "gemini-fast" } })).ok).toBe(true);
+      expect(h.agy.frames.filter((f) => f.method === "session/set_config_option" && f.params.configId === "model")).toHaveLength(1);
+    });
+
+    localStorage.clear(); seedSignedIn();
+    await withHost(apply, {
+      agyOptions: {
+        onFrame: (f: AnyRec, ctx: AnyRec) => {
+          if (f.method !== "session/new") return false;
+          ctx.emit({ id: f.id, result: {
+            sessionId: "11111111-1111-4111-8111-000000000512",
+            configOptions: [{ id: "model", category: "model", currentValue: "gemini-hidden", options: [{ value: "gemini-fast", name: "Gemini Fast" }] }],
+          } });
+          return true;
+        },
+      },
+    }, async (h) => {
+      expect((await h.runTurn("picker-omits-current", { config: { model: "" } })).ok).toBe(true);
+      expect(h.agy.frames.filter((f) => f.method === "session/set_config_option" && f.params.configId === "model")).toHaveLength(0);
+    });
+
+    const clock = useFakeClock();
+    try {
+      localStorage.clear(); seedSignedIn();
+      const prof = "/home/tester/.local/state/buzz-antigravity";
+      const staleSec = Math.floor((clock.now() - 60_000) / 1000);
+      const staleMsg = JSON.stringify({ priority: "MESSAGE_PRIORITY_HIGH", sender: "sub", content: "old", timestamp: new Date(clock.now() - 60_000).toISOString() });
+      await withHost(apply, {
+        supportsGuardedWake: true,
+        profilePath: prof,
+        files: {
+          [`${prof}/antigravity-acp/brain/11111111-1111-4111-8111-000000000001/.system_generated/messages/001.json`]: enc(staleMsg),
+        },
+        commandHandlers: {
+          "session-files": async () => `R ${prof}/antigravity-acp\nFM ${enc(staleMsg).length} ${staleSec} 001.json\n`,
+        },
+      }, async (h) => {
+        let settled = false;
+        const d = h.makeDelivery("stale-inbox");
+        const p = h.type.run(d.delivery).then(() => d.done()).then((r: AnyRec) => { settled = true; return r; });
+        await h.agy.waitForPrompt(1);
+        await clock.advance(4_000);
+        expect(settled).toBe(true);
+        expect((await p).ok).toBe(true);
+      });
+
+      localStorage.clear(); seedSignedIn();
+      const freshSec = Math.ceil((clock.now() + 5_000) / 1000);
+      const freshMsg = JSON.stringify({ priority: "MESSAGE_PRIORITY_HIGH", sender: "sub", content: "fresh", timestamp: new Date(clock.now() + 5_000).toISOString() });
+      await withHost(apply, {
+        supportsGuardedWake: true,
+        profilePath: prof,
+        files: {
+          [`${prof}/antigravity-acp/brain/11111111-1111-4111-8111-000000000001/.system_generated/messages/002.json`]: enc(freshMsg),
+        },
+        commandHandlers: {
+          "session-files": async () => `R ${prof}/antigravity-acp\nFM ${enc(freshMsg).length} ${freshSec} 002.json\n`,
+        },
+      }, async (h) => {
+        let settled = false;
+        const d = h.makeDelivery("fresh-inbox");
+        const p = h.type.run(d.delivery).then(() => d.done()).then((r: AnyRec) => { settled = true; return r; });
+        await h.agy.waitForPrompt(1);
+        await clock.advance(4_000);
+        expect(settled).toBe(false);
+        d.stop();
+        expect((await p).stopped).toBe(true);
+      });
+
+      localStorage.clear(); seedSignedIn(localStorage, { method: "agent-platform", project: "p", location: "us-central1" });
+      await withHost(apply, { agyOptions: { serverVersion: "1.6.2" } }, async (h) => {
+        expect((await h.runTurn("adc-162-a", { channelId: "c-162", root: "r1" })).ok).toBe(true);
+        await clock.advance(25 * 60_000);
+        expect((await h.runTurn("adc-162-mid", { channelId: "c-162", root: "r1" })).ok).toBe(true);
+        await clock.advance(25 * 60_000);
+        expect((await h.runTurn("adc-162-b", { channelId: "c-162", root: "r1" })).ok).toBe(true);
+        expect(h.agy.spawns).toHaveLength(1);
+      });
+    } finally { clock.restore(); }
+  });
+
+  it("extends scheduleSleepAware across host sleep, resets session/resume 90s inactivity on updates with 10m ceiling, and retries transient Stop baseline reads", async () => {
+    const clock = useFakeClock();
+    try {
+      let fired = 0;
+      const cancel = scheduleSleepAware(() => { fired++; }, 90_000, clock.now);
+      await clock.advance(30_000);
+      expect(fired).toBe(0);
+      clock.shift(20 * 60_000);
+      await clock.advance(30_000);
+      expect(fired).toBe(0);
+      await clock.advance(60_000);
+      expect(fired).toBe(1);
+      cancel();
+
+      let cancelledFire = 0;
+      const stop = scheduleSleepAware(() => { cancelledFire++; }, 90_000, clock.now);
+      stop();
+      await clock.advance(120_000);
+      expect(cancelledFire).toBe(0);
+
+      const sharedStore = createMemoryAgentStore();
+      seedSignedIn();
+      await withHost(apply, { agentStorage: sharedStore }, async (h) => {
+        expect((await h.runTurn("seed-resume-timeout")).ok).toBe(true);
+      });
+
+      localStorage.clear(); seedSignedIn();
+      const resumeSeen = gate<{ id: number; sid: string; ctx: AnyRec }>();
+      await withHost(apply, {
+        agentStorage: sharedStore,
+        agyOptions: {
+          onFrame: (f: AnyRec, ctx: AnyRec) => {
+            if (f.method === "session/resume") {
+              resumeSeen.resolve({ id: f.id, sid: f.params.sessionId, ctx });
+              return true;
+            }
+            return false;
+          },
+        },
+      }, async (h) => {
+        const p = h.runTurn("slow-resume-updates");
+        const { id, sid, ctx } = await resumeSeen.promise;
+        await clock.advance(60_000);
+        upd(ctx, sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "replaying" } });
+        await clock.advance(60_000);
+        ctx.emit({ id, result: { sessionId: sid, configOptions: [{ id: "model", category: "model", currentValue: "gemini-fast", options: [{ value: "gemini-fast", name: "Gemini Fast" }] }] } });
+        expect((await p).ok).toBe(true);
+      });
+
+      localStorage.clear(); seedSignedIn();
+      const capSeen = gate<{ sid: string; ctx: AnyRec }>();
+      await withHost(apply, {
+        agentStorage: sharedStore,
+        agyOptions: {
+          onFrame: (f: AnyRec, ctx: AnyRec) => {
+            if (f.method === "session/resume") {
+              capSeen.resolve({ sid: f.params.sessionId, ctx });
+              return true;
+            }
+            return false;
+          },
+        },
+      }, async (h) => {
+        const p = h.runTurn("slow-resume-ceiling");
+        const { sid, ctx } = await capSeen.promise;
+        for (let i = 0; i < 10; i++) {
+          await clock.advance(60_000);
+          upd(ctx, sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `r${i}` } });
+        }
+        await clock.advance(5_000);
+        expect((await p).ok).toBe(true);
+        expect(h.agy.frames.some((f) => f.method === "session/new")).toBe(true);
+      });
+    } finally { clock.restore(); }
+
+    const probeSeqs: number[] = [];
+    const unsettledProbes: number[] = [];
+    const mkMachine = (onProbe: (seq: number) => void, onUnsettled: (since: number) => void) => createTurnMachine({ now: 1_000, postPromptStream: true }, {
+      setTimer: () => {}, clearTimer: () => {},
+      hasOpenAgentRequests: () => false, hasSiblingSession: () => false,
+      probeSilenceLog: () => {},
+      probeUnsettledReply: (_seq, since) => { onUnsettled(since); },
+      probeHookContinueBaseline: (seq) => { onProbe(seq); },
+      probeHoldLog: () => {}, seedSwarm: () => {}, probeSwarm: () => {},
+      probePendingReply: () => {}, captureBaseline: () => {}, probeChildren: () => {},
+      sendContinue: () => {}, sendFollowUp: () => {}, requireRestart: () => {},
+      terminalizeTools: () => {}, reportChildFrame: () => {}, sendCancel: () => {},
+      abortPrompt: () => {}, cancelOrCloseRpc: () => {}, retirePrompt: () => {},
+      releaseRetired: () => {}, disableSteer: () => {}, drainTools: () => {},
+      forgetSession: () => {}, postQuestion: () => {}, finish: () => {},
+    });
+    const m = mkMachine((seq) => { probeSeqs.push(seq); }, (since) => { unsettledProbes.push(since); });
+    m.onPromptStarted(1_000, 1, { max: 2, inode: "in-1", reached: false }, true);
+    m.onHookContinued(1_100, undefined);
+    for (let i = 0; i < 3; i++) {
+      m.onFrame(1_200 + i * 200, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `chunk-${i}` } });
+      expect(probeSeqs).toHaveLength(i + 1);
+      m.onHookContinueBaseline(probeSeqs.at(-1)!, 1_300 + i * 200, { status: "failed" });
+    }
+    m.onFrame(1_900, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "after-budget" } });
+    m.onFrame(2_000, { sessionUpdate: "usage_update", used: 100, size: 1000 });
+    m.onTick(12_100, 12_100);
+    expect([probeSeqs.length, unsettledProbes]).toEqual([3, []]);
+
+    const recSeqs: number[] = [], recUnsettled: number[] = [];
+    const m2 = mkMachine((seq) => { recSeqs.push(seq); }, (since) => { recUnsettled.push(since); });
+    m2.onPromptStarted(1_000, 1, { max: 2, inode: "in-1", reached: false }, true);
+    m2.onHookContinued(1_100, undefined);
+    m2.onFrame(1_200, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "c1" } });
+    m2.onHookContinueBaseline(recSeqs.at(-1)!, 1_300, { status: "failed" });
+    m2.onFrame(1_400, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "c2" } });
+    m2.onHookContinueBaseline(recSeqs.at(-1)!, 1_500, { status: "resolved", log: { max: 5, inode: "in-1", reached: false } });
+    m2.onFrame(1_600, { sessionUpdate: "usage_update", used: 100, size: 1000 });
+    m2.onTick(11_700, 11_700);
+    expect([recSeqs.length, recUnsettled]).toEqual([2, [5]]);
+  });
+
+  it("nudges once on blank whitespace reply, orders fallback prompt before instructions, defuses non-owner/steer slash commands, short-circuits compact Stop hooks & strips leaked SYSTEM_MESSAGE", async () => {
+    seedSignedIn();
+    let blankTurn = 0;
+    await withHost(apply, {
+      agyOptions: {
+        thought: "", answer: "",
+        onFrame: onPrompt((f, ctx) => {
+          blankTurn++;
+          upd(ctx, f.params.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: blankTurn === 1 ? "   \n\t " : "real reply" } });
+          endTurn(ctx, f, { usage: { inputTokens: 10, outputTokens: 2 } });
+        }),
+      },
+    }, async (h) => {
+      const r = await h.runTurn("blank-mention");
+      expect([
+        r.ok,
+        h.agy.promptFrames.length,
+        h.agy.promptFrames[1]?.params.prompt[0]?.text,
+      ]).toEqual([true, 2, copy.followUpPrompt]);
+    });
+
+    localStorage.clear(); seedSignedIn();
+    await withHost(apply, {
+      agyOptions: {
+        thought: "", answer: "",
+        onFrame: onPrompt((f, ctx) => {
+          upd(ctx, f.params.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "   \n" } });
+          endTurn(ctx, f, { usage: { inputTokens: 10, outputTokens: 2 } });
+        }),
+      },
+    }, async (h) => {
+      const st = h.makeStandaloneTurn("interest-blank");
+      const r = await h.type.runOnce(st.turn);
+      expect([r.ok, h.agy.promptFrames.length]).toEqual([true, 1]);
+    });
+
+    localStorage.clear(); seedSignedIn();
+    const hookPromptInputs: string[] = [];
+    const buildEnvelope = (content: string) => [
+      "<context>\nChannel: #ops /help\n</context>",
+      "<thread-context>\nEarlier note: /help\n</thread-context>",
+      "<mention>\nMentioned for /help\n</mention>",
+      `<buzz-event>\n${JSON.stringify({ content })}\nRequest: ${JSON.stringify(content)}\n</buzz-event>`,
+    ].join("\n\n");
+    const attUrl = "https://files.example/notes";
+    const attTags = [["imeta", `url ${attUrl}`, "m text/plain", "size 40000", "filename notes /help today.txt"]];
+    const attMedia = new Map([[attUrl, { path: "/tmp/notes-help.txt", size: 40_000, type: "text/plain", data: "" }]]);
+    await withHost(apply, {
+      kitOverrides: {
+        turnPrompt: async (d: AnyRec, _p: AnyRec, op: AnyRec) => ({
+          text: buildEnvelope(d.trigger?.type === "mention" ? d.trigger.event?.content ?? "" : ""),
+          cursor: `cur:${op?.cursor ?? "0"}`,
+          restore: () => {},
+        }),
+      },
+      dispatchHook: async (_harness: string, event: string, input: AnyRec, _ctx: AnyRec, opts: AnyRec) => {
+        if (event === "UserPromptSubmit") {
+          hookPromptInputs.push(input.prompt);
+          const raw = { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: "Hook note: /help" } };
+          return opts.accepts(raw) ? raw : undefined;
+        }
+        return undefined;
+      },
+      agyOptions: { supportsSystemPromptAppend: false, hold: true },
+    }, async (h) => {
+      const d1 = h.makeDelivery("/help", { senderPubkey: "peer-pubkey", tags: attTags, media: attMedia }), p1 = h.type.run(d1.delivery);
+      await h.agy.waitForPrompt(1);
+      const firstBlocks = h.agy.promptFrames[0].params.prompt.map((b: AnyRec) => b.text ?? "");
+      const firstAll = firstBlocks.join("\n");
+      expect([
+        firstBlocks.findIndex((t: string) => t.includes("<buzz-event>")) < firstBlocks.findIndex((t: string) => t.includes("Buzz base instructions")),
+        firstAll.includes("/\u2060help"),
+        /\/help\b/.test(firstAll),
+        /\/help\b/.test(hookPromptInputs[0] ?? ""),
+        firstAll.includes("Buzz base instructions"),
+      ]).toEqual([true, true, false, true, true]);
+
+      const dSteer = h.makeDelivery("/help", { senderPubkey: "owner-pubkey", tags: attTags, media: attMedia }), pSteer = h.type.run(dSteer.delivery);
+      await h.agy.waitForPrompt(2);
+      const steerAll = h.agy.promptFrames[1].params.prompt.map((b: AnyRec) => b.text ?? "").join("\n");
+      expect([steerAll.includes("/\u2060help"), /\/help\b/.test(steerAll), /\/help\b/.test(hookPromptInputs[1] ?? "")]).toEqual([true, false, true]);
+
+      h.agy.spawns[0].releaseNextPrompt({ stopReason: "end_turn" });
+      h.agy.spawns[0].releaseNextPrompt({ stopReason: "end_turn" });
+      await Promise.all([p1, pSteer]);
+
+      const dOwner = h.makeDelivery("/help", { channelId: "c-slash", root: "r1", senderPubkey: "owner-pubkey", tags: attTags, media: attMedia }), pOwner = h.type.run(dOwner.delivery);
+      await h.agy.waitForPrompt(3);
+      const ownerBlocks = h.agy.promptFrames[2].params.prompt.map((b: AnyRec) => b.text ?? "");
+      const ownerMain = ownerBlocks[0] ?? "";
+      const eventStart = ownerMain.indexOf("<buzz-event>"), eventEnd = ownerMain.indexOf("</buzz-event>") + "</buzz-event>".length;
+      const outsideEvent = ownerMain.slice(0, eventStart) + ownerMain.slice(eventEnd) + "\n" + ownerBlocks.slice(1).join("\n");
+      expect([
+        ownerMain.slice(eventStart, eventEnd).includes('Request: "/help"'),
+        outsideEvent.includes('[Attached file "notes /\u2060help today.txt"'),
+        outsideEvent.includes("Hook note: /\u2060help"),
+        /\/help\b/.test(outsideEvent),
+      ]).toEqual([true, true, true, false]);
+      h.agy.spawns[1].releaseNextPrompt({ stopReason: "end_turn" });
+      await pOwner;
+    });
+
+    localStorage.clear(); seedSignedIn();
+    const stopInputs: AnyRec[] = [];
+    const hookTurn = gate<{ sid: string; url: string; secret: string; ctx: AnyRec; frame: AnyRec }>();
+    const compactTurnHit = gate<{ sid: string; url: string; secret: string; ctx: AnyRec; frame: AnyRec }>();
+    let promptNum = 0;
+    await withHost(apply, {
+      dispatchHook: async (_harness: string, event: string, input: AnyRec, _ctx: AnyRec, opts: AnyRec) => {
+        if (event === "Stop") {
+          stopInputs.push(input);
+          const raw = { decision: "block", reason: "keep going" };
+          return opts.accepts(raw) ? raw : undefined;
+        }
+        return undefined;
+      },
+      agyOptions: {
+        hold: true,
+        onFrame: onPrompt((f, ctx) => {
+          promptNum++;
+          const info = { sid: f.params.sessionId, url: ctx.spawn.env.BUZZ_AGY_HOOK_URL, secret: ctx.spawn.env.BUZZ_AGY_HOOK_SECRET, ctx, frame: f };
+          if (promptNum === 1) hookTurn.resolve(info);
+          else compactTurnHit.resolve(info);
+        }),
+      },
+    }, async (h) => {
+      const d = h.makeDelivery("hook-check"), p = h.type.run(d.delivery);
+      const t1 = await hookTurn.promise;
+      upd(t1.ctx, t1.sid, { sessionUpdate: "available_commands_update", availableCommands: [{ name: "compact" }] });
+      upd(t1.ctx, t1.sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Visible\nuser\nThe following is a <SYSTEM_" } });
+      upd(t1.ctx, t1.sid, { sessionUpdate: "usage_update", used: 100, size: 1000 });
+      upd(t1.ctx, t1.sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "MESSAGE>internal " } });
+      upd(t1.ctx, t1.sid, { sessionUpdate: "available_commands_update", availableCommands: [{ name: "compact" }] });
+      upd(t1.ctx, t1.sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "leak</SYS" } });
+      upd(t1.ctx, t1.sid, { sessionUpdate: "usage_update", used: 120, size: 1000 });
+      upd(t1.ctx, t1.sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "TEM_MESSAGE>\nreply." } });
+      await flush(10);
+      const termResp = await h.mcp.rpc(t1.url, "ping", {
+        secret: t1.secret, event: "stop",
+        input: { conversationId: t1.sid, terminationReason: "TERMINAL_CUSTOM_HOOK" },
+      });
+      expect([termResp, stopInputs[0]?.last_assistant_message]).toEqual([{}, "Visible\nreply."]);
+      t1.ctx.emit({ id: t1.frame.id, result: { stopReason: "end_turn" } });
+      await p; await d.done();
+
+      h.emitDirectory({ status: "ready", running: [{ key: "owner/agent", name: "Clover", type: "com.squareup.antigravity/antigravity", config: h.defaultConfig() }] });
+      const compactP = h.type.sessionControls.run(
+        { key: "owner/agent", pubkey: "a".repeat(64), relay: "wss://buzz.example", config: h.defaultConfig() },
+        { channelId: "chan-1", root: "root-1" },
+        "compact",
+      );
+      const t2 = await compactTurnHit.promise;
+      const stopBefore = stopInputs.length;
+      const compactStop = await h.mcp.rpc(t2.url, "ping", {
+        secret: t2.secret, event: "stop",
+        input: { conversationId: t2.sid },
+      });
+      expect([compactStop, stopInputs.length]).toEqual([{}, stopBefore]);
+      t2.ctx.emit({ id: t2.frame.id, result: { stopReason: "end_turn" } });
+      await compactP;
+    });
+  });
+
+  it("cancels parked permissions without stale wakes or session loss and separates HTTP 503 messages from connectionLost", async () => {
+    localStorage.clear(); seedSignedIn();
+    const wakes: { wake: AnyRec; current: () => boolean; gate: ReturnType<typeof gate<{ status: "delivered" | "dropped" }>> }[] = [];
+    const withWake = (ctx: Parameters<typeof apply>[0]) => apply({
+      ...ctx,
+      agents: {
+        ...ctx.agents,
+        supportsGuardedWake: true,
+        wake: (_member: string, wake: AnyRec, opts: { current: () => boolean }) => {
+          const g = gate<{ status: "delivered" | "dropped" }>();
+          wakes.push({ wake, current: opts.current, gate: g });
+          return g.promise;
+        },
+      },
+    } as unknown as Parameters<typeof apply>[0]);
+
+    const clock = useFakeClock();
+    try {
+      await withHost(withWake, {}, async (h) => {
+        expect((await h.runTurn("park-perm")).ok).toBe(true);
+        const sp = h.agy.spawns[0], sid = h.agy.promptFrames[0].params.sessionId;
+        sp.emit({ id: 901, method: "session/request_permission", params: { sessionId: sid, toolCall: { toolCallId: "p-901" }, options: [{ optionId: "once", kind: "allow_once" }] } });
+        await flush(10);
+        expect([wakes.length, wakes[0].current()]).toEqual([1, true]);
+
+        sp.emit({ method: "$/cancel_request", params: { requestId: 901 } });
+        await flush(10);
+        const replies901 = h.agy.frames.filter((f) => f.id === 901);
+        expect([replies901.length, replies901[0]?.error?.code, wakes[0].current()]).toEqual([1, -32800, false]);
+
+        wakes[0].gate.resolve({ status: "dropped" });
+        await flush(10);
+        expect(sp.killed + sp.ended).toBe(0);
+
+        sp.emit({ id: 902, method: "session/request_permission", params: { sessionId: sid, toolCall: { toolCallId: "p-902" }, options: [{ optionId: "once", kind: "allow_once" }] } });
+        sp.emit({ id: 903, method: "session/request_permission", params: { sessionId: sid, toolCall: { toolCallId: "p-903" }, options: [{ optionId: "once", kind: "allow_once" }] } });
+        await flush(10);
+        expect([wakes.length, wakes[1].current()]).toEqual([2, true]);
+
+        sp.emit({ method: "$/cancel_request", params: { requestId: 902 } });
+        await flush(10);
+        expect([h.agy.frames.filter((f) => f.id === 902).map((f) => f.error?.code), wakes[1].current()]).toEqual([[-32800], true]);
+
+        const dw = h.makeDelivery(wakes[1].wake.text, {
+          trigger: { type: "plugin", plugin: "com.squareup.antigravity", text: wakes[1].wake.text },
+        });
+        const wp = h.type.run(dw.delivery);
+        wakes[1].gate.resolve({ status: "delivered" });
+        const reply903 = await h.agy.waitForFrame((f) => f.id === 903);
+        await clock.advance(5_000);
+        await wp;
+        expect([reply903?.result?.outcome?.optionId, h.agy.frames.filter((f) => f.id === 901).length, h.activityText().includes(copy.activity.backgroundWakeCount(1, 8))]).toEqual(["once", 1, true]);
+        expect([(await dw.done()).ok, h.agy.spawns.length]).toEqual([true, 1]);
+      });
+    } finally { clock.restore(); }
+
+    for (const [errObj, expectLost] of [
+      [{ message: "UNAVAILABLE (code 503): upstream connection refused" }, false],
+      [{ code: 503, status: "UNAVAILABLE", message: "upstream connection refused" }, false],
+      [{ code: 503, message: "upstream connection refused" }, false],
+      [{ statusCode: "409", message: "connection reset by peer" }, false],
+      [{ message: "ECONNRESET: socket hang up" }, true],
+    ] as const) {
+      localStorage.clear(); seedSignedIn();
+      await withHost(apply, {
+        agyOptions: { onFrame: onPrompt((f, ctx) => ctx.emit({ id: f.id, result: { stopReason: "error", error: errObj } })) },
+      }, async (h) => {
+        const r = await h.runTurn("stop-reason-err");
+        expect([r.ok, "connectionLost" in r, r.connectionLost]).toEqual([false, expectLost, expectLost ? true : undefined]);
+      });
+
+      localStorage.clear(); seedSignedIn();
+      await withHost(apply, { agyOptions: { hold: true } }, async (h) => {
+        const d1 = h.makeDelivery("steer-503-1"), p1 = h.type.run(d1.delivery);
+        await h.agy.waitForPrompt(1); await flush();
+        const d2 = h.makeDelivery("steer-503-2"), p2 = h.type.run(d2.delivery);
+        await h.agy.waitForPrompt(2); await flush();
+        const d3 = h.makeDelivery("steer-503-3"), p3 = h.type.run(d3.delivery);
+        await h.agy.waitForPrompt(3); await flush();
+        const sp = h.agy.spawns[0], [f1, f2, f3] = sp.heldPrompts.splice(0, 3);
+        sp.emit({ id: f2.id, result: { stopReason: "error", error: errObj } });
+        const r2 = await d2.done();
+        sp.emit({ id: f3.id, result: { stopReason: "end_turn" } });
+        sp.emit({ id: f1.id, result: { stopReason: "end_turn" } });
+        await Promise.all([p1, p2, p3]);
+        expect([r2.ok, "connectionLost" in r2, r2.connectionLost]).toEqual([false, expectLost, expectLost ? true : undefined]);
+      });
+    }
+
+    for (const [msg, expectLost] of [
+      ["UNAVAILABLE (code 503): upstream connection refused", false],
+      ["transport error: dial tcp: connection refused", true],
+    ] as const) {
+      localStorage.clear(); seedSignedIn();
+      let c = 0;
+      await withHost(apply, {
+        commandHandlers: {
+          "session-log": async () => (++c === 1 ? "431\nnosteps\n" : outcomeRow(msg, 3, 17)),
+        },
+        agyOptions: { onFrame: onPrompt((f, ctx) => endTurn(ctx, f)) },
+      }, async (h) => {
+        const r = await h.runTurn("step17-503-vs-transport");
+        expect([r.ok, "connectionLost" in r, r.connectionLost]).toEqual([false, expectLost, expectLost ? true : undefined]);
+      });
+    }
+
+    for (const [rpcErr, expectLost] of [
+      [{ code: -32603, message: "Internal error", data: { error: { code: 503, status: "UNAVAILABLE", message: "upstream connection refused" } } }, false],
+      [{ code: -32603, message: "Internal error", data: { error: { code: 503, message: "upstream connection refused" } } }, false],
+      [{ code: -32603, message: "ECONNRESET: socket hang up" }, true],
+    ] as const) {
+      localStorage.clear(); seedSignedIn();
+      await withHost(apply, {
+        agyOptions: {
+          onFrame: (f: AnyRec, ctx: AnyRec) => {
+            if (f.method === "session/new") { ctx.emit({ id: f.id, error: rpcErr }); return true; }
+            return false;
+          },
+        },
+      }, async (h) => {
+        const r = await h.runTurn("session-new-rpc-503");
+        expect([r.ok, "connectionLost" in r, r.connectionLost]).toEqual([false, expectLost, expectLost ? true : undefined]);
+      });
+
+      localStorage.clear(); seedSignedIn();
+      await withHost(apply, { agyOptions: { hold: true } }, async (h) => {
+        const d1 = h.makeDelivery("rpc-steer-1"), p1 = h.type.run(d1.delivery);
+        await h.agy.waitForPrompt(1); await flush();
+        const d2 = h.makeDelivery("rpc-steer-2"), p2 = h.type.run(d2.delivery);
+        await h.agy.waitForPrompt(2); await flush();
+        const d3 = h.makeDelivery("rpc-steer-3"), p3 = h.type.run(d3.delivery);
+        await h.agy.waitForPrompt(3); await flush();
+        const sp = h.agy.spawns[0], [f1, f2, f3] = sp.heldPrompts.splice(0, 3);
+        sp.emit({ id: f2.id, error: rpcErr });
+        const r2 = await d2.done();
+        sp.emit({ id: f3.id, result: { stopReason: "end_turn" } });
+        sp.emit({ id: f1.id, result: { stopReason: "end_turn" } });
+        await Promise.all([p1, p2, p3]);
+        expect([r2.ok, "connectionLost" in r2, r2.connectionLost]).toEqual([false, expectLost, expectLost ? true : undefined]);
+      });
+    }
+  });
+
+  it("handles oversized >128 MiB ACP stdout lines by dropping notifications, rejecting prefix-ID calls, and closing on uncorrelatable responses", async () => {
+    const meg = "x".repeat(1024 * 1024);
+    const emitOversized = (emitStdout: (s: string) => void, prefix: string, suffix: string) => {
+      emitStdout(prefix);
+      for (let i = 0; i < 129; i++) emitStdout(meg);
+      emitStdout(suffix + "\n");
+    };
+    const startRawAcp = async () => {
+      let emitStdout!: (s: string) => void;
+      let finishExit!: (code: number) => void;
+      let killed = 0;
+      let disconnectedReason: Error | undefined;
+      const sentIds: number[] = [];
+      const exited = new Promise<number>((resolve) => { finishExit = resolve; });
+      const acp = createAcp(() => undefined, (err) => { disconnectedReason = err; });
+      await acp.start(async (_id, opts) => {
+        emitStdout = opts!.onStdout!;
+        return {
+          write: async (chunk: string) => {
+            const msg = JSON.parse(chunk);
+            if (msg.method === "initialize") {
+              opts?.onStdout?.(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 2 } })}\n`);
+            } else if (typeof msg.id === "number") {
+              sentIds.push(msg.id);
+            }
+          },
+          end: async () => undefined,
+          kill: async () => { killed++; finishExit(0); },
+          exited,
+        };
+      }, "/tmp", { args: [], env: {} });
+      return { acp, emitStdout, sentIds, getKilled: () => killed, getDisconnected: () => disconnectedReason };
+    };
+
+    const s1 = await startRawAcp();
+    const keepAlive = s1.acp.call("session/prompt", { sessionId: "s-1" });
+    await flush(5);
+    emitOversized(s1.emitStdout, '{"jsonrpc":"2.0","method":"session/update","params":"', '"}');
+    s1.emitStdout(`${JSON.stringify({ jsonrpc: "2.0", id: s1.sentIds[0], result: { stopReason: "end_turn" } })}\n`);
+    expect(await keepAlive).toEqual({ stopReason: "end_turn" });
+
+    const bigCall = s1.acp.call("session/prompt", { sessionId: "s-1" });
+    const siblingCall = s1.acp.call("session/prompt", { sessionId: "s-2" });
+    await flush(5);
+    const [, bigId, siblingId] = s1.sentIds;
+    emitOversized(s1.emitStdout, `{"jsonrpc":"2.0","id":${bigId},"result":"`, '"}');
+    await expect(bigCall).rejects.toThrow(copy.error.responseTooLarge);
+    s1.emitStdout(`${JSON.stringify({ jsonrpc: "2.0", id: siblingId, result: { stopReason: "end_turn" } })}\n`);
+    expect(await siblingCall).toEqual({ stopReason: "end_turn" });
+    await s1.acp.close();
+
+    const s2 = await startRawAcp();
+    const uncorrelatable = s2.acp.call("session/prompt", { sessionId: "s-3" });
+    await flush(5);
+    emitOversized(s2.emitStdout, '{"jsonrpc":"2.0","result":"', `","id":${s2.sentIds[0]}}`);
+    await expect(uncorrelatable).rejects.toThrow(copy.error.responseTooLarge);
+    await flush(10);
+    expect([s2.acp.connected, s2.getKilled() > 0, s2.getDisconnected()?.message]).toEqual([false, true, copy.error.responseTooLarge]);
   });
 });

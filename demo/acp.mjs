@@ -91,7 +91,7 @@ export function createPeer({ emit, callTool, fixture, receipts, openSession, ses
         case "initialize":
           return ok(id, {
             protocolVersion: 1,
-            agentInfo: { name: "Antigravity ACP Server", version: "1.5.28" },
+            agentInfo: { name: "Antigravity ACP Server", version: fixture.account?.auth?.method === "oauth-personal" ? "1.5.28" : (fixture.version && fixture.version !== "checking" ? fixture.version : "1.5.12") },
             authMethods: [{ id: "oauth-personal" }, { id: "oauth-business" }, { id: "gemini-api-key" }, { id: "agent-platform" }],
             agentCapabilities: { mcpCapabilities: { http: true }, sessionCapabilities: { resume: {}, close: {} }, ...(fixture.logout !== "unsupported" && { auth: { logout: {} } }), _meta: { antigravity: { systemPrompt: { append: true } } } },
           });
@@ -101,13 +101,14 @@ export function createPeer({ emit, callTool, fixture, receipts, openSession, ses
             return err(id, -32000, JSON.stringify({ error: { code: 403, status: "PERMISSION_DENIED", details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", domain: "cloudcode-pa.googleapis.com", reason: "VALIDATION_REQUIRED", metadata: { validation_url: "https://accounts.google.com/signin/continue?sarp=1&scc=1" } }] } }));
           }
           if (fixture.authenticate === "rejected" || (params.methodId === "gemini-api-key" && !env?.GEMINI_API_KEY)) return err(id, -32602, "The credentials were rejected");
+          if (fixture.prompt === "expired") return err(id, -32000, "Sign-in expired");
           signedIn = true; receipts.authenticated.push(params.methodId); return ok(id, {});
         case "logout":
           if (fixture.logout === "pending") return;
           signedIn = false; return ok(id, {});
         case "session/new": case "session/resume": {
           const probe = !params.mcpServers?.length;
-          if (!signedIn || (fixture.prompt === "expired" && !probe)) return err(id, -32000, "Sign-in expired");
+          if (!signedIn || fixture.prompt === "expired") return err(id, -32000, "Sign-in expired");
           if (!probe && ((method === "session/resume" && !session) || !params._meta?.antigravity?.systemPrompt?.append)) return err(id, -32602, "The demo session is not available");
           const sessionId = session ? params.sessionId : openSession();
           const cur = session ?? { configOptions: probe && fixture.models === "none" ? [] : structuredClone(options) };

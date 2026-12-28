@@ -420,7 +420,8 @@ export function parseSessionFiles(text: string, parent: string, child?: string):
   if (receiptsFit) used += receipts.size;
   const messages: NamedFile[] = [], omittedMessages: string[] = [];
   let included = 0;
-  for (const { size, ...file } of inbox) {
+  for (const file of inbox) {
+    const { size } = file;
     if (file.name === "read") { if (receiptsFit) messages.push(file); else if (child) return; }
     else if (size <= MAX_FILE && included < limit && used + size <= MAX_BYTES) { messages.push(file); included++; used += size; }
     else if (child) return;

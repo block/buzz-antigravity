@@ -248,6 +248,9 @@ export function agentViews(React: typeof R, { account, readiness, ui, SaveButton
     accountState().phase === "signed-in" ? null : actions(note(copy.model.signInToLoad), button(copy.model.signIn, { onClick: onSignIn }));
   function CreateModel(props: Creation) {
     const { current, snapshot, modelUnavailable } = useCreation(props);
+    React.useEffect(() => {
+      if (snapshot.phase === "ready") account.refreshIfStale?.(snapshot.version);
+    }, [snapshot.phase, snapshot.version]);
     const slotRef = React.useRef<HTMLDivElement>(null);
     let releaseFocus = () => {};
     const signIn = useSignIn(props.agent, () => releaseFocus());
@@ -288,7 +291,10 @@ export function agentViews(React: typeof R, { account, readiness, ui, SaveButton
   }
 
   function SettingsTab({ agent, save, settingsHost, settingsSection }: Settings) {
-    const id = React.useId(), saved = config(agent.config), { offered } = accountState();
+    const id = React.useId(), saved = config(agent.config), { offered } = accountState(), install = installState();
+    React.useEffect(() => {
+      if (install.phase === "ready") account.refreshIfStale?.(install.version);
+    }, [install.phase, install.version]);
     const [edits, setEdits] = React.useState<Partial<Config>>({}), [awaiting, setAwaiting] = React.useState<Partial<Config>>({});
     const [busy, setBusy] = React.useState(false), [error, setError] = React.useState({ text: "", seq: 0 });
     const saveErrorRef = React.useRef<HTMLParagraphElement>(null);

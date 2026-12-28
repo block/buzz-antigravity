@@ -1,6 +1,6 @@
 import type { Delivery, McpHandler } from "@buzz/author";
 import type { Json } from "./host";
-import { cut, fields, formatMcpToolName, isMessageTool, TOOL_CALL, unwrapToolCall } from "./tools";
+import { cut, fields, formatMcpToolName, isMessageTool, TOOL_CALL, unwrapQuotedKeys, unwrapToolCall } from "./tools";
 export { isMessageTool, namedBuzzCall, proxiedBuzzCall, TOOL_CALL, unwrapToolCall, type BuzzCall } from "./tools";
 
 type HostTool = Json & { name: string };
@@ -132,8 +132,12 @@ export function proxyBuzzTools(handler: McpHandler): McpHandler {
       saveTools(res.result);
       return { ...res, result: listedTools(res.result) };
     }
-    const proxy = req.method === "tools/call" ? proxyRequest(req.params?.name, req.params?.arguments) : undefined;
-    if (!proxy) return handler(message);
+    if (req.method !== "tools/call") return handler(message);
+    const params = fields(req.params);
+    const rawArgs = params?.arguments;
+    const callArgs = rawArgs === undefined ? undefined : unwrapQuotedKeys(rawArgs);
+    const proxy = proxyRequest(params?.name, callArgs);
+    if (!proxy) return handler(params && callArgs !== rawArgs ? { ...req, params: { ...params, arguments: callArgs } } : message);
     const answer = (result: Json) => ({ jsonrpc: "2.0", id: req.id, result });
     if (proxy.kind === "refused") return answer(proxy.result);
     const hit = await loadTools(req.id);
@@ -153,7 +157,7 @@ export function proxyBuzzTools(handler: McpHandler): McpHandler {
     }
     let reply: unknown;
     try {
-      reply = await handler({ ...req, params: { ...req.params, name: proxy.name, arguments: forwardArgs } });
+      reply = await handler({ ...req, params: { ...params, name: proxy.name, arguments: forwardArgs } });
     } catch (err) {
       cachedTools = undefined; cachedByName = undefined;
       throw err;

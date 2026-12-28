@@ -34,7 +34,7 @@ Then open **Settings → Plugins → Manage plugins → Add → Browse** and sel
 
 ## Installing & updating `agy`
 
-The built-in installer runs a fixed manifest command (never piping a remote script into `bash`): it fetches Google's release manifest for your OS and CPU architecture, downloads only from Google's public release storage (`storage.googleapis.com/antigravity-public/antigravity-cli/`), verifies the SHA-512 checksum, and installs `agy` into `~/.local/bin`.
+The built-in installer runs a fixed manifest command (never piping a remote script into `bash`): it fetches Google's release manifest for macOS or glibc Linux (reporting a clear unsupported message on musl Linux without downloading), downloads only from Google's public release storage (`storage.googleapis.com/antigravity-public/antigravity-cli/`), verifies the SHA-512 checksum, and installs `agy` into `~/.local/bin`.
 
 Once installed, click **Check for updates** in **Settings → Agent setup → Antigravity** (or wait for the hourly background check when installed by Buzz) and click **Update to X.Y.Z** to update `~/.local/bin/agy` without interrupting sign-in or active agents. If your `agy` binary comes from another `PATH` location such as Homebrew, update it through that package manager.
 

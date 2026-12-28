@@ -118,7 +118,7 @@ function createReadiness(sources: Sources) {
         if (res.code !== 0) throw new Error(copy.error.installFailed(res.code));
         folder = res.folder;
         if (!signal.aborted) {
-          const invalid = await sources.validate(installer.version, folder, signal).catch(() => copy.install.couldNotStart);
+          const invalid = await sources.validate(installer.version, folder, signal).catch(e => posixLaunchDiagnostic("", e) ?? copy.install.couldNotStart);
           if (invalid !== undefined) throw new Error(invalid);
         }
         if (!signal.aborted) {
@@ -225,12 +225,34 @@ export function identifiesAs(hello: Json, version: string) {
     && agentInfo.version.replace(/^(v|agy_acp_server_)/, "") === version
     && (protocolVersion === 1 || protocolVersion === 2) && cap?.loadSession === true && !!cap.sessionCapabilities?.resume && !!cap.auth?.logout;
 }
-export function launchFailureMessage(stderr: string, code?: number | null) {
+const ENOEXEC_RE = /\bENOEXEC\b|Exec format error|cannot execute binary file|Bad CPU type in executable/i;
+const EPERM_RE = /\b(?:EPERM|EACCES)\b|Operation not permitted|Permission denied/i;
+function posixLaunchDiagnostic(text: string, error?: unknown) {
+  const seen = new Set<unknown>();
+  const parts = text ? [text] : [];
+  for (let cur = error; cur !== undefined && cur !== null && !seen.has(cur) && seen.size < 8; ) {
+    seen.add(cur);
+    if (typeof cur === "string") { parts.push(cur); break; }
+    if (typeof cur !== "object") break;
+    const rec = cur as { code?: unknown; message?: unknown; cause?: unknown };
+    if (rec.code === "ENOEXEC") return copy.install.wrongArchitecture;
+    if (rec.code === "EPERM" || rec.code === "EACCES") return copy.install.permissionDenied;
+    if (typeof rec.message === "string" && rec.message) parts.push(rec.message);
+    cur = rec.cause;
+  }
+  const combined = parts.join("\n");
+  if (ENOEXEC_RE.test(combined)) return copy.install.wrongArchitecture;
+  if (EPERM_RE.test(combined)) return copy.install.permissionDenied;
+}
+export function launchFailureMessage(stderr: string, code?: number | null, error?: unknown) {
   const out = copy.install;
   if (/\b(AF_INET6|enforce_kernel_ipv6_support)\b/.test(stderr)) return out.ipv6;
   if (/page-size\.cc|Compile-time page size does not match/.test(stderr)) return out.largePages;
-  const lib = /error while loading shared libraries:\s*([^:\r\n]+)/i.exec(stripAnsi(stderr))?.[1]?.replace(/[\x00-\x1f\x7f]/g, " ").trim();
+  const clean = stripAnsi(stderr);
+  const lib = /error while loading shared libraries:\s*([^:\r\n]+)/i.exec(clean)?.[1]?.replace(/[\x00-\x1f\x7f]/g, " ").trim();
   if (lib) return out.missingLibrary(lib.length > 120 ? cut(lib, 119) + "…" : lib);
+  const posix = posixLaunchDiagnostic(clean, error);
+  if (posix) return posix;
   return typeof code === "number" && Number.isInteger(code) && code !== 0 ? out.couldNotStartWithCode(code) : out.couldNotStart;
 }
 async function verify(spawn: Spawn, launch: ValidationLaunch, version: string, signal: AbortSignal) {
@@ -249,28 +271,28 @@ async function verify(spawn: Spawn, launch: ValidationLaunch, version: string, s
   } catch (error) {
     signal.throwIfAborted();
     if (deadline.aborted) return copy.install.timedOut;
-    if (!started) return error instanceof AgyError ? error.message : copy.install.couldNotStart;
+    if (!started) return error instanceof AgyError ? error.message : posixLaunchDiagnostic("", error) ?? copy.install.couldNotStart;
     const running = client.connected, settle = AbortSignal.any([deadline, AbortSignal.timeout(5000)]);
     const waitExit = () => withSignal(exited!, settle).catch(() => undefined);
     if (!running && exited) await waitExit();
     await withSignal(client.close(), settle).catch(() => undefined);
     if (!running && exited && code === undefined) await waitExit();
-    return launchFailureMessage(stderr, running ? undefined : code ?? (error instanceof ProcessExited ? error.code : undefined));
+    return launchFailureMessage(stderr, running ? undefined : code ?? (error instanceof ProcessExited ? error.code : undefined), error);
   } finally { await client.close().catch(() => undefined); }
 }
 
 const versions = /^\d+\.\d+\.\d+$/;
 export function parseRelease(output: string | null): ReleaseInfo | undefined {
   const [platform, ...body] = (output ?? "").split("\n");
-  const match = /^(darwin|linux)_(amd64|arm64)(_musl)?$/.exec(platform!);
+  const match = /^(darwin|linux)_(amd64|arm64)$/.exec(platform!);
   if (!match) return;
   try {
     const { version, url, sha512 } = JSON.parse(body.join("\n")) ?? {};
     if (typeof version !== "string" || !versions.test(version) || typeof url !== "string" || typeof sha512 !== "string" || !/^[a-f0-9]{128}$/i.test(sha512)) return;
-    const [, os, arch, musl = ""] = match, prefix = `https://storage.googleapis.com/antigravity-public/antigravity-cli/${version}-`;
+    const [, os, arch] = match, prefix = `https://storage.googleapis.com/antigravity-public/antigravity-cli/${version}-`;
     if (!url.startsWith(prefix)) return;
     const path = url.slice(prefix.length);
-    const expected = `${os}${arch === "arm64" ? "-arm" : "-x64"}${musl ? "-musl" : ""}/cli_${os === "darwin" ? "mac" : "linux"}_${arch === "amd64" ? "x64" : arch}${musl}.tar.gz`;
+    const expected = `${os}${arch === "arm64" ? "-arm" : "-x64"}/cli_${os === "darwin" ? "mac" : "linux"}_${arch === "amd64" ? "x64" : arch}.tar.gz`;
     if (/^\d+\//.test(path) && path.replace(/^\d+\//, "") === expected) return { version, url, sha512: sha512.toLowerCase() };
   } catch { return; }
 }
@@ -280,6 +302,7 @@ export function hostSources(host: Pick<Host, "runCommand" | "spawn">, store: Sto
   const release = async (signal: AbortSignal) => {
     const value = await withSignal(host.runCommand("release"), signal);
     signal.throwIfAborted();
+    if (value?.trim() === "musl") throw new Error(copy.install.muslUnsupported);
     return parseRelease(value);
   };
   return {
@@ -290,7 +313,14 @@ export function hostSources(host: Pick<Host, "runCommand" | "spawn">, store: Sto
       const artifact = selected ?? await release(signal);
       if (!artifact) throw new Error(copy.error.noRelease);
       let folder = "";
-      const child = await spawn("install", { args: ["stage", artifact.url, artifact.sha512], onStdout: c => { folder += c; }, onStderr });
+      let child: Awaited<ReturnType<typeof spawn>>;
+      try {
+        child = await spawn("install", { args: ["stage", artifact.url, artifact.sha512], onStdout: c => { folder += c; }, onStderr });
+      } catch (e) {
+        const diag = posixLaunchDiagnostic("", e);
+        if (diag) throw new Error(diag);
+        throw e;
+      }
       return { version: artifact.version, exited: child.exited.then(code => ({ code, folder: folder.trim() })), stop: () => child.kill() };
     },
     validate: (version, folder, signal) => spawn

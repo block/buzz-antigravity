@@ -88,7 +88,7 @@ function prompt(id: string, at: number, text: string, row: { author?: string; au
   const author = row.author || resolve?.(row.authorPubkey);
   return { id, at, type: "prompt", text, ...(author && { author }), ...(row.authorPubkey && { authorPubkey: row.authorPubkey }), sections: sections(row.sections, row.eventId), steer };
 }
-function item(scope: string, time: number, step: Step, index: number, resolve?: AuthorResolver, children?: readonly Step[], childrenLabel?: string): HostTranscriptItem {
+function item(scope: string, time: number, step: Step, index: number, resolve?: AuthorResolver, children?: readonly Step[], childrenLabel?: string, seenToolIds?: Set<string>): HostTranscriptItem {
   const id = join(scope, index), at = step.at ?? time;
   switch (step.kind) {
     case "asked": return prompt(id, at, step.text, step, true, resolve);
@@ -100,13 +100,23 @@ function item(scope: string, time: number, step: Step, index: number, resolve?: 
       return { id, at, type: "status", text: step.severity === "info" ? body : `${copy.activity.notice[step.severity]}: ${body}` };
     }
     case "tool": {
-      const toolId = join(scope, "tool", step.id), { diffs = [], paths = [], input = "", result = "" } = step;
+      let toolId = step.occ !== undefined ? join(scope, "tool", step.id, step.occ) : join(scope, "tool", step.id);
+      if (seenToolIds) {
+        if (seenToolIds.has(toolId)) {
+          let dup = 1;
+          while (seenToolIds.has(join(toolId, dup))) dup++;
+          toolId = join(toolId, dup);
+        }
+        seenToolIds.add(toolId);
+      }
+      const childSeen = children?.length ? new Set<string>() : undefined;
+      const { diffs = [], paths = [], input = "", result = "" } = step;
       return {
         id: toolId, at, type: "tool", toolCallId: step.id, title: displayTitle(step), kind: step.toolKind ?? "",
         status: step.status === "cancelled" ? "terminated" : step.status, input, output: result, paths, diffs,
         ...(step.at !== undefined && step.completedAt !== undefined && step.completedAt >= step.at && { completedAt: step.completedAt }),
         truncated: step.outputCut === true || hasShortened(input, result, paths, diffs),
-        ...(children?.length && { children: children.map((c, i) => item(toolId, at, c, i, resolve)), ...(childrenLabel && { childrenLabel }) }),
+        ...(children?.length && { children: children.map((c, i) => item(toolId, at, c, i, resolve, undefined, undefined, childSeen)), ...(childrenLabel && { childrenLabel }) }),
       };
     }
   }
@@ -119,8 +129,9 @@ function project(shown: Conversation, start: number, children: Children, resolve
     const newSession = !!turn.newSession || offset === 0 && !continued || !!(prev?.nativeSessionId && turn.nativeSessionId && prev.nativeSessionId !== turn.nativeSessionId);
     const triggers = new Set(turn.eventId ? [turn.eventId] : []), extras = turn.nativeSessionId ? children.get(turn.nativeSessionId) : undefined;
     const steps = visible(turn.steps), used = new Set<string>();
-    let lastSwarm: string | undefined;
-    for (const s of steps) if (s.kind === "tool" && swarm(s)) lastSwarm = s.id;
+    let lastSwarm: ToolStep | undefined;
+    for (const s of steps) if (s.kind === "tool" && swarm(s)) lastSwarm = s;
+    const seenToolIds = new Set<string>();
     const items = [prompt(join(turn.id, "prompt"), turn.at, turn.asked, turn, false, resolve)];
     for (const [i, step] of steps.entries()) {
       if (step.kind === "asked" && step.eventId) triggers.add(step.eventId);
@@ -128,10 +139,10 @@ function project(shown: Conversation, start: number, children: Children, resolve
       if (extras && step.kind === "tool" && (step.subagent || swarm(step))) {
         nested = [];
         for (const c of extras.children.get(step.id) ?? []) if (!hideNotice(c)) { if (c.kind === "tool") used.add(c.id); nested.push(c); }
-        if (step.id === lastSwarm) for (const c of extras.swarm ?? []) if (!hideNotice(c) && (c.kind !== "tool" || !used.has(c.id))) nested.push(c);
+        if (step === lastSwarm) for (const c of extras.swarm ?? []) if (!hideNotice(c) && (c.kind !== "tool" || !used.has(c.id))) nested.push(c);
         label = swarm(step) ? "Swarm activity" : copy.activity.childSteps;
       }
-      items.push(item(turn.id, turn.at, step, i, resolve, nested, label));
+      items.push(item(turn.id, turn.at, step, i, resolve, nested, label, seenToolIds));
     }
     return {
       turnId: turn.id, channelId: shown.conversation ? channel ?? shown.key : null, threadRootId: shown.conversation ? root ?? null : undefined,

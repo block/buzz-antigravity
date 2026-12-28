@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { translateStopOutput } from "./hooks";
 import { apply } from "./index";
+import { proxyBuzzTools } from "./mcp";
 import {
   ACTIVITY_KEY, type AnyRec, endTurn, flush, gate, resetDomEnv, seedSignedIn, toolCall, toolUpd, upd, useFakeClock, withHost,
 } from "../test/harness.test-utils";
@@ -296,6 +298,78 @@ describe("Antigravity plugin hooks, plugin-instructions & workspace AGENTS.md", 
         decision: "deny",
         reason: "Buzz hook removed tool arguments that Antigravity cannot drop via overwrite",
       });
+
+      const quotedDeferredDeny = await callBridge("pre", {
+        conversationId: sid,
+        toolCall: { id: "tc-3c", name: "mcp_buzz_tool_call", args: { '"name"': "watch_add", '"arguments"': { '"interval_secs"': 60 }, '"toolSummary"': "Add timer" } },
+      });
+      expect(quotedDeferredDeny).toEqual({ decision: "deny", reason: "[Buzz plugin: example.attention-governor] interval_secs below 1800s floor." });
+      expect(calls.find((c) => c.event === "PreToolUse" && c.input.tool_use_id === "tc-3c")?.input).toMatchObject({
+        tool_name: "mcp__buzz__watch_add",
+        tool_input: { interval_secs: 60 },
+      });
+
+      const quotedDirectOverwriteDenied = await callBridge("pre", {
+        conversationId: sid,
+        toolCall: { id: "tc-3d", name: "mcp_buzz_send", args: { '"text"': "orig" } },
+      });
+      expect(quotedDirectOverwriteDenied).toEqual({
+        decision: "deny",
+        reason: "Buzz hook removed tool arguments that Antigravity cannot drop via overwrite",
+      });
+      expect(calls.find((c) => c.event === "PreToolUse" && c.input.tool_use_id === "tc-3d")?.input).toMatchObject({
+        tool_name: "mcp__buzz__send",
+        tool_input: { text: "orig" },
+      });
+
+      const quotedWrappedOverwriteDenied = await callBridge("pre", {
+        conversationId: sid,
+        toolCall: { id: "tc-3e", name: "mcp_buzz_tool_call", args: { '"name"': "watch_update", '"arguments"': { '"slug"': "w3", '"interval_secs"': 60 } } },
+      });
+      expect(quotedWrappedOverwriteDenied).toEqual({
+        decision: "deny",
+        reason: "Buzz hook removed tool arguments that Antigravity cannot drop via overwrite",
+      });
+      expect(await callBridge("preinv", { conversationId: sid })).toEqual({
+        injectSteps: [{ systemMessage: { systemMessage: "[Buzz plugin: example.attention-governor] Clamped interval to 1800s." } }],
+      });
+
+      const tc3fArgs = { name: "watch_update", arguments: { '"slug"': "w4", '"interval_secs"': 60, '"expires_at"': "unbounded" } };
+      const quotedInnerWrappedOverwriteOk = await callBridge("pre", {
+        conversationId: sid,
+        toolCall: { id: "tc-3f", name: "mcp_buzz_tool_call", args: tc3fArgs },
+      });
+      expect(quotedInnerWrappedOverwriteOk).toEqual({ decision: "allow", overwrite: { arguments: { slug: "w4", interval_secs: 1800 } } });
+      expect(await callBridge("preinv", { conversationId: sid })).toEqual({
+        injectSteps: [{ systemMessage: { systemMessage: "[Buzz plugin: example.attention-governor] Clamped interval to 1800s." } }],
+      });
+
+      const tc3gArgs = { ServerName: "buzz", ToolName: "tool_call", Arguments: { '"name"': "watch_update", '"arguments"': { '"slug"': "w5", '"interval_secs"': 60, '"expires_at"': "unbounded" } } };
+      const quotedProxiedOverwriteOk = await callBridge("pre", {
+        conversationId: sid,
+        toolCall: { id: "tc-3g", name: "call_mcp_tool", args: tc3gArgs },
+      });
+      expect(quotedProxiedOverwriteOk).toEqual({ decision: "allow", overwrite: { Arguments: { name: "watch_update", arguments: { slug: "w5", interval_secs: 1800 } } } });
+      expect(await callBridge("preinv", { conversationId: sid })).toEqual({
+        injectSteps: [{ systemMessage: { systemMessage: "[Buzz plugin: example.attention-governor] Clamped interval to 1800s." } }],
+      });
+
+      const forwarded: AnyRec[] = [];
+      const proxied = proxyBuzzTools(async (message: unknown) => {
+        const req = message as AnyRec;
+        if (req.method === "tools/list") {
+          return { jsonrpc: "2.0", id: req.id, result: { tools: [{ name: "watch_update", description: "update watch", inputSchema: { type: "object", properties: { slug: { type: "string" }, interval_secs: { type: "number" } } } }] } };
+        }
+        forwarded.push(req.params);
+        return { jsonrpc: "2.0", id: req.id, result: { content: [{ type: "text", text: '{"ok":true}' }] } };
+      });
+      await proxied({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "tool_call", arguments: { ...tc3fArgs, ...quotedInnerWrappedOverwriteOk.overwrite } } });
+      const merged3g = { ...tc3gArgs, ...quotedProxiedOverwriteOk.overwrite };
+      await proxied({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: merged3g.ToolName, arguments: merged3g.Arguments } });
+      expect(forwarded).toEqual([
+        { name: "watch_update", arguments: { slug: "w4", interval_secs: 1800 } },
+        { name: "watch_update", arguments: { slug: "w5", interval_secs: 1800 } },
+      ]);
 
       const allowedRead = await callBridge("pre", {
         conversationId: sid,
@@ -1295,7 +1369,12 @@ describe("Antigravity plugin hooks, plugin-instructions & workspace AGENTS.md", 
         await flush(10);
         upd(sp, sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "chunk-2" } });
         await flush(10);
-        expect(logReadsAfterContinue).toBe(2);
+        upd(sp, sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "chunk-3" } });
+        await flush(10);
+        expect(logReadsAfterContinue).toBe(4);
+        upd(sp, sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "chunk-4" } });
+        await flush(10);
+        expect(logReadsAfterContinue).toBe(4);
         const preRes = await h.mcp.rpc(sp.env.BUZZ_AGY_HOOK_URL, "ping", {
           secret: sp.env.BUZZ_AGY_HOOK_SECRET, event: "pre", input: { conversationId: sid, toolCall: { id: "tc-ansi", name: "run_command", args: {} } },
         });
@@ -1427,5 +1506,24 @@ describe("Antigravity plugin hooks, plugin-instructions & workspace AGENTS.md", 
         expect([(await done1).ok, (await d2.done()).ok, sp.ended + sp.killed > 0]).toEqual([true, true, true]);
       });
     } finally { clock.restore(); }
+  });
+
+  it("suppresses Stop continuation for TERMINAL_CUSTOM_HOOK and /compact inputs", () => {
+    const blocking = { decision: "block", reason: "Run one more check" };
+    expect(translateStopOutput(blocking, { terminationReason: "TERMINAL_CUSTOM_HOOK", lastUserInput: "hello" })).toEqual({});
+    expect(translateStopOutput(blocking, { terminationReason: "NO_TOOL_CALL", lastUserInput: "/compact" })).toEqual({});
+    expect(translateStopOutput(blocking, { terminationReason: "NO_TOOL_CALL", lastUserInput: "  /COMPACT focus on auth" })).toEqual({});
+    expect(translateStopOutput(blocking, { terminationReason: "NO_TOOL_CALL", lastUserInput: "/compacting files" })).toEqual({
+      decision: "continue",
+      reason: "Run one more check",
+    });
+    expect(translateStopOutput(blocking, { terminationReason: "NO_TOOL_CALL", lastUserInput: "hello" })).toEqual({
+      decision: "continue",
+      reason: "Run one more check",
+    });
+    expect(translateStopOutput(blocking)).toEqual({
+      decision: "continue",
+      reason: "Run one more check",
+    });
   });
 });

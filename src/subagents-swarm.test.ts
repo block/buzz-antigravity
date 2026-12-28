@@ -2,6 +2,8 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import * as React from "react";
 import { afterEach, describe, expect, it } from "vitest";
 import { apply } from "./index";
+import { SessionFilesReader } from "./session-files";
+import { type TurnChild } from "./work";
 import { ACTIVITY_KEY, type AnyRec, createBuzzHost, enc, endTurn, flush, gate, onPrompt, resetDomEnv, seedSignedIn, toolCall, toolUpd, upd, useFakeClock, withHost } from "../test/harness.test-utils";
 
 const PROF = "/home/tester/.local/state/buzz-antigravity", BRAIN = `${PROF}/antigravity-acp/brain/11111111-1111-4111-8111-000000000001/.system_generated`;
@@ -744,7 +746,9 @@ describe("subagents, swarms, schedules & workflows", () => {
         await act(async () => { fireEvent.click(screen.getByRole("button", { name: /View transcript/i })); await flush(30); });
         const children: AnyRec[] = loaded.at(-1)?.turns?.at(-1)?.items?.find((i: AnyRec) => i.toolCallId === "sw1")?.children ?? [];
         const askedTexts = children.filter((s) => s.type === "prompt").map((s) => s.text);
-        expect(askedTexts).toEqual(["[swarm] new board message #2"]);
+        const statusTexts = children.filter((s) => s.type === "status").map((s) => s.text);
+        expect(askedTexts).toEqual([]);
+        expect(statusTexts).toContain("System notice\n[swarm] new board message #2");
         const w1Wait = children.find((s) => s.toolCallId === `child:${wid1}:4:0`);
         const w2Wait = children.find((s) => s.toolCallId === `child:${wid2}:2:0`);
         expect([w1Wait?.status, w2Wait?.status]).toEqual(["in_progress", "terminated"]);
@@ -1001,5 +1005,358 @@ describe("subagents, swarms, schedules & workflows", () => {
         expect(h.agy.frames.some((f) => f.method === "session/close")).toBe(true);
       });
     } finally { clock.restore(); }
+  });
+
+  it("treats compacted tool-result steps as pending regardless of since while filtering stale unread waking inbox messages", async () => {
+    const sid = "11111111-1111-4111-8111-000000000010";
+    const root = `${PROF}/antigravity-acp`;
+    const baseTime = Date.UTC(2026, 11, 28, 12, 0, 0);
+    const ts = Math.floor(baseTime / 1000);
+    const sig = new AbortController().signal;
+    let transcript = "";
+    let msgLines = "";
+    const files = new Map<string, Uint8Array>();
+    const reader = new SessionFilesReader(
+      async () => `R ${root}\n${msgLines}T ${enc(transcript).length}\n${transcript}`,
+      async (p) => { const v = files.get(p); if (v) return v; throw new Error(`ENOENT: ${p}`); },
+    );
+
+    const oldAt = new Date(baseTime - 60_000).toISOString();
+    for (const status of ["DONE", "ERROR", "RUNNING"]) {
+      transcript = [
+        JSON.stringify({ step_index: 1, type: "RUN_COMMAND", status, created_at: oldAt, content: "ok" }),
+        JSON.stringify({ step_index: 2, type: "CHECKPOINT", created_at: oldAt }),
+        "",
+      ].join("\n");
+      expect((await reader.pendingState(sid, root, sig, undefined, false, baseTime)).status).toBe("pending");
+    }
+
+    transcript = [
+      JSON.stringify({ step_index: 1, type: "RUN_COMMAND", status: "CANCELED", created_at: oldAt }),
+      JSON.stringify({ step_index: 2, type: "CHECKPOINT", created_at: oldAt }),
+    ].join("\n") + "\n";
+    expect((await reader.pendingState(sid, root, sig, undefined, false, baseTime)).status).toBe("clear");
+
+    transcript = [
+      JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", created_at: oldAt, content: "finished" }),
+      JSON.stringify({ step_index: 2, type: "CHECKPOINT", created_at: oldAt }),
+    ].join("\n") + "\n";
+    expect((await reader.pendingState(sid, root, sig, undefined, false, baseTime)).status).toBe("clear");
+
+    transcript = [
+      JSON.stringify({ step_index: 1, type: "RUN_COMMAND", status: "DONE", created_at: oldAt }),
+      "{\"step_index\":2,\"type\":\"CHECKPOINT",
+    ].join("\n");
+    expect((await reader.pendingState(sid, root, sig, undefined, false, baseTime)).status).toBe("clear");
+
+    transcript = "";
+    const staleMsg = enc(JSON.stringify({ id: "stale", sender: "system", priority: "MESSAGE_PRIORITY_HIGH", content: "old", timestamp: new Date(baseTime - 20_000).toISOString() }));
+    const freshMsg = enc(JSON.stringify({ id: "fresh", sender: "system", priority: "MESSAGE_PRIORITY_HIGH", content: "new", timestamp: new Date(baseTime - 2_000).toISOString() }));
+    const readRec = enc(JSON.stringify({}));
+    files.set(`${root}/brain/${sid}/.system_generated/messages/read.json`, readRec);
+    files.set(`${root}/brain/${sid}/.system_generated/messages/stale.json`, staleMsg);
+    msgLines = `FM ${readRec.length} ${ts} read.json\nFM ${staleMsg.length} ${ts} stale.json\n`;
+    expect((await reader.pendingState(sid, root, sig, undefined, false, baseTime)).status).toBe("clear");
+    expect(await reader.live(sid, sig, undefined, undefined, baseTime, undefined, baseTime)).toBe("idle");
+    expect((await reader.pendingState(sid, root, sig, undefined, false, baseTime - 30_000)).status).toBe("pending");
+
+    files.set(`${root}/brain/${sid}/.system_generated/messages/fresh.json`, freshMsg);
+    msgLines = `FM ${readRec.length} ${ts} read.json\nFM ${staleMsg.length} ${ts} stale.json\nFM ${freshMsg.length} ${ts} fresh.json\n`;
+    expect((await reader.pendingState(sid, root, sig, undefined, false, baseTime)).status).toBe("pending");
+    expect(await reader.live(sid, sig, undefined, undefined, baseTime, undefined, baseTime)).toBe("live");
+  });
+
+  it("keeps subagents alive on interim reports and non-parent wakes while settling missing transcripts without fresh unread wakes", async () => {
+    const sid = "11111111-1111-4111-8111-000000000020";
+    const cid = "cccccccc-1111-4111-8111-000000000021";
+    const sib = "cccccccc-2222-4111-8111-000000000022";
+    const root = `${PROF}/antigravity-acp`;
+    const pBase = `${root}/brain/${sid}/.system_generated`;
+    const cBase = `${root}/brain/${cid}/.system_generated`;
+    const t0 = Date.UTC(2026, 11, 28, 12, 0, 0);
+    const ts = Math.floor(t0 / 1000);
+    const sig = new AbortController().signal;
+
+    const files = new Map<string, Uint8Array>([
+      [`${pBase}/subagents/${cid}.json`, enc(JSON.stringify({ conversationId: cid, state: "SUBAGENT_STATE_ALIVE" }))],
+      [`${pBase}/messages/read.json`, enc(JSON.stringify({ "rep-1": true }))],
+      [`${pBase}/messages/rep-1.json`, enc(JSON.stringify({ id: "rep-1", sender: cid, priority: "MESSAGE_PRIORITY_HIGH", content: "interim update", timestamp: new Date(t0 + 2_000).toISOString() }))],
+      [`${cBase}/messages/read.json`, enc(JSON.stringify({ launch: true }))],
+      [`${cBase}/messages/launch.json`, enc(JSON.stringify({
+        id: "launch", sender: sid, priority: "MESSAGE_PRIORITY_HIGH", content: "investigate", timestamp: new Date(t0 + 1_000).toISOString(),
+        sourceMetadata: { tool: { conversationId: sid, toolCall: { id: "call-1", name: "invoke_subagent" } } },
+      }))],
+    ]);
+    let childTr = [
+      JSON.stringify({ step_index: 0, type: "PLANNER_RESPONSE", status: "DONE", created_at: new Date(t0 + 2_000).toISOString(), tool_calls: [{ name: "send_message", args: { content: "interim update" } }, { name: "run_command", args: { CommandLine: "echo work" } }] }),
+      JSON.stringify({ step_index: 1, type: "SEND_MESSAGE", status: "DONE", created_at: new Date(t0 + 2_000).toISOString(), content: "sent" }),
+      JSON.stringify({ step_index: 2, type: "RUN_COMMAND", status: "RUNNING", created_at: new Date(t0 + 2_500).toISOString(), content: "working" }),
+    ].join("\n") + "\n";
+    let childHasSibWake = false;
+    let tick = 0;
+
+    const reader = new SessionFilesReader(
+      async (arg) => {
+        const q = arg.trim();
+        const ver = ++tick;
+        if (q === sid) {
+          return `R ${root}\nFS 90 ${ts} ${cid}.json\nFM 160 ${ts} rep-1.json\nFM 32 ${ts} read.json\nT 0\n`;
+        }
+        if (q === `${sid} ${cid}`) {
+          const extra = childHasSibWake ? `FM 160 ${ts + ver} sib-wake.json\n` : "";
+          return `R ${root}\nFM 220 ${ts} launch.json\n${extra}FM 64 ${ts + ver} read.json\nT ${enc(childTr).length}\n${childTr}`;
+        }
+        return `R ${root}\nT 0\n`;
+      },
+      async (p) => { const v = files.get(p); if (v) return v; throw new Error(`ENOENT: ${p}`); },
+    );
+    const tracked = new Map<string, TurnChild>([["call-1", { status: "running", sessions: [cid] }]]);
+
+    expect(await reader.live(sid, sig)).toBe("live");
+    expect((await reader.childWork(sid, tracked, sig)).children?.get("call-1")?.status).toBe("running");
+    const interimSteps = (await reader.readChildSteps(sid, new Set(["call-1"]), sig)).get("call-1") ?? [];
+    expect(interimSteps.find((s) => s.kind === "tool" && s.id === `child:${cid}:0:1`)).toMatchObject({ status: "in_progress" });
+
+    childTr += JSON.stringify({ step_index: 3, type: "PLANNER_RESPONSE", status: "DONE", created_at: new Date(t0 + 3_000).toISOString(), content: "all done" }) + "\n";
+    expect(await reader.live(sid, sig)).toBe("idle");
+    expect((await reader.childWork(sid, tracked, sig)).children?.get("call-1")?.status).toBe("resting");
+    const doneSteps = (await reader.readChildSteps(sid, new Set(["call-1"]), sig)).get("call-1") ?? [];
+    expect(doneSteps.find((s) => s.kind === "tool" && s.id === `child:${cid}:0:1`)).toMatchObject({ status: "cancelled" });
+
+    childHasSibWake = true;
+    files.set(`${cBase}/messages/sib-wake.json`, enc(JSON.stringify({ id: "sib-wake", sender: sib, priority: "MESSAGE_PRIORITY_HIGH", content: "check this", timestamp: new Date(t0 + 4_000).toISOString() })));
+    files.set(`${cBase}/messages/read.json`, enc(JSON.stringify({ launch: true, "sib-wake": true })));
+    expect(await reader.live(sid, sig)).toBe("live");
+    expect((await reader.childWork(sid, tracked, sig)).children?.get("call-1")?.status).toBe("running");
+
+    childTr += JSON.stringify({ step_index: 4, type: "PLANNER_RESPONSE", status: "DONE", created_at: new Date(t0 + 5_000).toISOString(), content: "handled wake" }) + "\n";
+    expect(await reader.live(sid, sig)).toBe("idle");
+    expect((await reader.childWork(sid, tracked, sig)).children?.get("call-1")?.status).toBe("resting");
+
+    childTr = "";
+    files.set(`${cBase}/messages/read.json`, enc(JSON.stringify({ launch: true })));
+    expect(await reader.live(sid, sig)).toBe("live");
+    expect((await reader.childWork(sid, tracked, sig)).children?.get("call-1")?.status).toBe("running");
+
+    files.set(`${cBase}/messages/read.json`, enc(JSON.stringify({ launch: true, "sib-wake": true })));
+    expect(await reader.live(sid, sig)).toBe("idle");
+    expect((await reader.childWork(sid, tracked, sig)).children?.get("call-1")?.status).toBe("resting");
+  });
+
+  it("caches inbox files by entryStamp and incrementally summarizes parent reports past MAX_MESSAGES without exceeding the 8 MiB budget", async () => {
+    const sid = "11111111-1111-4111-8111-000000000030";
+    const cid1 = "cccccccc-1111-4111-8111-000000000031";
+    const cid2 = "cccccccc-2222-4111-8111-000000000032";
+    const root = `${PROF}/antigravity-acp`;
+    const pBase = `${root}/brain/${sid}/.system_generated`;
+    const c1Base = `${root}/brain/${cid1}/.system_generated`;
+    const c2Base = `${root}/brain/${cid2}/.system_generated`;
+    const t0 = Date.UTC(2026, 11, 28, 12, 0, 0);
+    const ts = Math.floor(t0 / 1000);
+    const sig = new AbortController().signal;
+
+    const filler = enc(JSON.stringify({ sender: "system", priority: "MESSAGE_PRIORITY_LOW", content: "x".repeat(1100), timestamp: new Date(t0 + 500).toISOString() }));
+    const rep1 = enc(JSON.stringify({ id: "rep-1", sender: cid1, priority: "MESSAGE_PRIORITY_HIGH", content: "c1 done", timestamp: new Date(t0 + 3_000).toISOString() }));
+    const rep2 = enc(JSON.stringify({ id: "rep-2", sender: cid2, priority: "MESSAGE_PRIORITY_HIGH", content: "c2 done", timestamp: new Date(t0 + 2_000).toISOString() }));
+    const rec1 = enc(JSON.stringify({ conversationId: cid1, state: "SUBAGENT_STATE_ALIVE" }));
+    const rec2 = enc(JSON.stringify({ conversationId: cid2, state: "SUBAGENT_STATE_ALIVE" }));
+    const launch1 = enc(JSON.stringify({
+      id: "l1", sender: sid, priority: "MESSAGE_PRIORITY_HIGH", content: "task 1", timestamp: new Date(t0 + 1_000).toISOString(),
+      sourceMetadata: { tool: { conversationId: sid, toolCall: { id: "call-1", name: "invoke_subagent" } } },
+    }));
+    const launch2 = enc(JSON.stringify({
+      id: "l2", sender: sid, priority: "MESSAGE_PRIORITY_HIGH", content: "task 2", timestamp: new Date(t0 + 1_000).toISOString(),
+      sourceMetadata: { tool: { conversationId: sid, toolCall: { id: "call-2", name: "invoke_subagent" } } },
+    }));
+    const childRead = enc(JSON.stringify({ l1: true, l2: true }));
+    const childDoneTr = JSON.stringify({ step_index: 0, type: "PLANNER_RESPONSE", status: "DONE", created_at: new Date(t0 + 3_500).toISOString(), content: "done" }) + "\n";
+
+    let totalFillers = 4500;
+    let includeRep1 = false;
+    let dropFirstFiller = false;
+    let launch1Mtime = ts;
+    const readCounts = new Map<string, number>();
+
+    const buildReadJson = () => {
+      const obj: Record<string, boolean> = { "rep-2": true };
+      if (includeRep1) obj["rep-1"] = true;
+      for (let i = dropFirstFiller ? 1 : 0; i < totalFillers; i++) obj[`f-${i}`] = true;
+      return enc(JSON.stringify(obj));
+    };
+
+    const reader = new SessionFilesReader(
+      async (arg) => {
+        const q = arg.trim();
+        if (q === sid) {
+          const readBytes = buildReadJson();
+          const rows = [
+            `R ${root}`,
+            `FS ${rec1.length} ${ts} ${cid1}.json`,
+            `FS ${rec2.length} ${ts} ${cid2}.json`,
+            `FM ${readBytes.length} ${ts} read.json`,
+            `FM ${rep2.length} ${ts} rep-2.json`,
+          ];
+          if (includeRep1) rows.push(`FM ${rep1.length} ${ts + 10} rep-1.json`);
+          for (let i = dropFirstFiller ? 1 : 0; i < totalFillers; i++) {
+            rows.push(`FM ${filler.length} ${ts} f-${i}.json`);
+          }
+          rows.push("T 0");
+          return rows.join("\n") + "\n";
+        }
+        if (q === `${sid} ${cid1}`) {
+          return `R ${root}\nFM ${launch1.length} ${launch1Mtime} l1.json\nFM ${childRead.length} ${ts} read.json\nT ${enc(childDoneTr).length}\n${childDoneTr}`;
+        }
+        if (q === `${sid} ${cid2}`) {
+          return `R ${root}\nFM ${launch2.length} ${ts} l2.json\nFM ${childRead.length} ${ts} read.json\nT ${enc(childDoneTr).length}\n${childDoneTr}`;
+        }
+        return `R ${root}\nT 0\n`;
+      },
+      async (p) => {
+        readCounts.set(p, (readCounts.get(p) ?? 0) + 1);
+        if (p === `${pBase}/subagents/${cid1}.json`) return rec1;
+        if (p === `${pBase}/subagents/${cid2}.json`) return rec2;
+        if (p === `${pBase}/messages/read.json`) return buildReadJson();
+        if (p === `${pBase}/messages/rep-1.json`) return rep1;
+        if (p === `${pBase}/messages/rep-2.json`) return rep2;
+        if (p.startsWith(`${pBase}/messages/f-`)) return filler;
+        if (p === `${c1Base}/messages/l1.json`) return launch1;
+        if (p === `${c2Base}/messages/l2.json`) return launch2;
+        if (p === `${c1Base}/messages/read.json` || p === `${c2Base}/messages/read.json`) return childRead;
+        throw new Error(`ENOENT: ${p}`);
+      },
+    );
+    const tracked = new Map<string, TurnChild>([
+      ["call-1", { status: "running", sessions: [cid1] }],
+      ["call-2", { status: "running", sessions: [cid2] }],
+    ]);
+
+    const poll1 = await reader.childWork(sid, tracked, sig);
+    expect([poll1.children?.get("call-1")?.status, poll1.children?.get("call-2")?.status]).toEqual(["running", "resting"]);
+    expect(readCounts.get(`${c1Base}/messages/l1.json`)).toBe(1);
+    expect(readCounts.get(`${c1Base}/messages/read.json`)).toBe(1);
+
+    const poll1Again = await reader.childWork(sid, tracked, sig);
+    expect(poll1Again.children?.get("call-1")?.status).toBe("running");
+    expect(readCounts.get(`${c1Base}/messages/l1.json`)).toBe(1);
+    expect(readCounts.get(`${c1Base}/messages/read.json`)).toBe(2);
+
+    launch1Mtime = ts + 5;
+    await reader.childWork(sid, tracked, sig);
+    expect(readCounts.get(`${c1Base}/messages/l1.json`)).toBe(2);
+
+    totalFillers = 8500;
+    includeRep1 = true;
+    const poll2 = await reader.childWork(sid, tracked, sig);
+    expect([poll2.children?.get("call-1")?.status, poll2.children?.get("call-2")?.status]).toEqual(["resting", "resting"]);
+    expect(await reader.live(sid, sig)).toBe("idle");
+    expect(readCounts.get(`${pBase}/messages/f-0.json`)).toBe(1);
+    expect(readCounts.get(`${pBase}/messages/f-8499.json`)).toBe(1);
+
+    dropFirstFiller = true;
+    includeRep1 = false;
+    totalFillers = 10;
+    expect(await reader.live(sid, sig)).toBe("live");
+    expect(readCounts.get(`${pBase}/messages/f-1.json`)).toBe(2);
+  });
+
+  it("prefers applied_model in swarm rosters and recovers truncated subagent edit diffs from transcript_full.jsonl ignoring cut-off lines", async () => {
+    const sid = "11111111-1111-4111-8111-000000000040";
+    const wid1 = "dddddddd-1111-4111-8111-000000000041";
+    const wid2 = "dddddddd-2222-4111-8111-000000000042";
+    const cid = "cccccccc-1111-4111-8111-000000000043";
+    const root = `${PROF}/antigravity-acp`;
+    const pBase = `${root}/brain/${sid}/.system_generated`;
+    const sig = new AbortController().signal;
+
+    const w1Tr = [
+      JSON.stringify({
+        step_index: 0, type: "PLANNER_RESPONSE", status: "DONE", model: "gemini-planner",
+        tool_calls: [
+          { id: "tc-empty", name: "write_file", args: { Path: "/repo/empty.ts", Content: "" } },
+          { id: "tc-edit", name: "edit_file", args: { Path: "/repo/app.ts", Edits: "<truncated 9000 bytes>" } },
+          { id: "tc-multi", name: "multi_replace_file_content", args: { TargetFile: "/repo/mod.ts", ReplacementChunks: "<truncated 8500 bytes>" } },
+        ],
+        truncated_fields: ["tool_calls"],
+      }),
+      JSON.stringify({ step_index: 1, type: "WRITE_FILE", status: "DONE", content: "ok" }),
+      JSON.stringify({ step_index: 2, type: "EDIT_FILE", status: "DONE", content: "ok" }),
+      JSON.stringify({ step_index: 3, type: "MULTI_REPLACE_FILE_CONTENT", status: "DONE", content: "ok" }),
+    ].join("\n") + "\n";
+    const w2Tr = JSON.stringify({ step_index: 0, type: "PLANNER_RESPONSE", status: "DONE", model: "gemini-planner-2", content: "ok" }) + "\n";
+    const fullW1 = [
+      "{\"step_index\":0,\"type\":\"PLANNER_RESPONSE\"",
+      JSON.stringify({
+        step_index: 0, type: "PLANNER_RESPONSE", status: "DONE", model: "gemini-planner",
+        tool_calls: [
+          { id: "tc-empty", name: "write_file", args: { Path: "/repo/empty.ts", Content: "" } },
+          { id: "tc-edit", name: "edit_file", args: { Path: "/repo/app.ts", Edits: [{ Target: "oldA", Replacement: "newA" }, { Target: "oldB", Replacement: "newB" }] } },
+          { id: "tc-multi", name: "multi_replace_file_content", args: { TargetFile: "/repo/mod.ts", ReplacementChunks: [{ TargetContent: "foo", ReplacementContent: "bar" }] } },
+        ],
+      }),
+      "{\"step_index\":9,\"type\":\"PLANNER_RESPONSE\",\"content\":\"cut-off",
+    ].join("\n");
+
+    const rosterJson = JSON.stringify({
+      members: {
+        w1: { conversation_id: wid1, model: "gemini-configured", applied_model: "gemini-applied", phase: "RUNNING", wake_mode: "mentions" },
+        w2: { conversation_id: wid2, model: "gemini-configured-2", phase: "RUNNING", wake_mode: "mentions" },
+        c1: { conversation_id: cid, model: "gemini-child-cfg", applied_model: "gemini-child-applied", phase: "RUNNING", wake_mode: "mentions" },
+      },
+    });
+    const launchMsg = JSON.stringify({
+      id: "l-cid", sender: sid, priority: "MESSAGE_PRIORITY_HIGH", content: "edit files",
+      sourceMetadata: { tool: { conversationId: sid, toolCall: { id: "sub-edit", name: "invoke_subagent" } } },
+    });
+    const files = new Map<string, Uint8Array>([
+      [`${pBase}/swarm/members.json`, enc(rosterJson)],
+      [`${pBase}/subagents/${cid}.json`, enc(JSON.stringify({ conversationId: cid, state: "SUBAGENT_STATE_ALIVE" }))],
+      [`${root}/brain/${wid1}/.system_generated/logs/transcript_full.jsonl`, enc(fullW1)],
+      [`${root}/brain/${cid}/.system_generated/logs/transcript_full.jsonl`, enc(fullW1)],
+      [`${root}/brain/${cid}/.system_generated/messages/l-cid.json`, enc(launchMsg)],
+    ]);
+
+    const reader = new SessionFilesReader(
+      async (arg) => {
+        const q = arg.trim();
+        if (q === sid || q === `${sid} @`) {
+          return `R ${root}\nFS 90 1000 ${cid}.json\nF ${enc(rosterJson).length} 1000 brain/${sid}/.system_generated/swarm/members.json\nT 0\n`;
+        }
+        if (q === `${sid} ~${wid1}`) return `R ${root}\nT ${enc(w1Tr).length}\n${w1Tr}`;
+        if (q === `${sid} ~${wid2}`) return `R ${root}\nT ${enc(w2Tr).length}\n${w2Tr}`;
+        if (q === `${sid} ~${cid}` || q === `${sid} ${cid}`) {
+          return `R ${root}\nFM ${enc(launchMsg).length} 1000 l-cid.json\nT ${enc(w1Tr).length}\n${w1Tr}`;
+        }
+        return `R ${root}\nT 0\n`;
+      },
+      async (p) => { const v = files.get(p); if (v) return v; throw new Error(`ENOENT: ${p}`); },
+    );
+
+    const swarmSteps = await reader.readSwarmSteps(sid, sig);
+    expect(swarmSteps.filter((s) => s.kind === "notice").map((s) => s.title)).toEqual([
+      "w1 (gemini-applied)",
+      "w2 (gemini-configured-2)",
+      "c1 (gemini-child-applied)",
+    ]);
+    const w1Tools = swarmSteps.filter((s) => s.kind === "tool" && s.id.startsWith(`child:${wid1}:`));
+    expect(w1Tools.map((s) => s.kind === "tool" ? s.diffs : undefined)).toEqual([
+      [{ path: "/repo/empty.ts", newText: "" }],
+      [
+        { path: "/repo/app.ts", oldText: "oldA", newText: "newA" },
+        { path: "/repo/app.ts", oldText: "oldB", newText: "newB" },
+      ],
+      [{ path: "/repo/mod.ts", oldText: "foo", newText: "bar" }],
+    ]);
+
+    const childMap = await reader.readChildSteps(sid, new Set(["sub-edit"]), sig);
+    const childSteps = childMap.get("sub-edit") ?? [];
+    expect(childSteps[0]).toMatchObject({ kind: "notice", description: "gemini-child-applied" });
+    expect(childSteps.filter((s) => s.kind === "tool").map((s) => s.kind === "tool" ? s.diffs : undefined)).toEqual([
+      [{ path: "/repo/empty.ts", newText: "" }],
+      [
+        { path: "/repo/app.ts", oldText: "oldA", newText: "newA" },
+        { path: "/repo/app.ts", oldText: "oldB", newText: "newB" },
+      ],
+      [{ path: "/repo/mod.ts", oldText: "foo", newText: "bar" }],
+    ]);
   });
 });

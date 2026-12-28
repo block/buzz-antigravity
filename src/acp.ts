@@ -41,8 +41,94 @@ const DATA_KEYS = ["details", "detail", "error", "error_subtype", "error_descrip
 const GENERIC_ACP_RE = /^(?:invalid params|internal error|unknown error|authentication failed)$/i;
 const MAX_STRAY_LINES = 100;
 const MAX_STDERR_CHARS = 2048, MAX_STDERR_LINES = 10, MAX_STDERR_LINE_CHARS = 512;
+const MAX_STDOUT_LINE_CHARS = 128 * 1024 * 1024, OVERFLOW_HEAD_CHARS = 256;
 const OMITTED_STDERR_LINE = "[omitted long stderr line]";
 const WRITE_CHUNK_CHARS = 262_144;
+function readJsonStringToken(text: string, start: number) {
+  let i = start + 1;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === "\\") { i += 2; continue; }
+    if (ch === '"') {
+      try { const value = JSON.parse(text.slice(start, i + 1)); return typeof value === "string" ? { value, next: i + 1 } : undefined; }
+      catch { return; }
+    }
+    i++;
+  }
+}
+function skipJsonValue(text: string, start: number) {
+  const ch = text[start];
+  if (ch === '"') return readJsonStringToken(text, start)?.next;
+  if (ch === "{" || ch === "[") {
+    let depth = 0, quoted = false;
+    for (let i = start; i < text.length; i++) {
+      const c = text[i];
+      if (quoted) { if (c === "\\") i++; else if (c === '"') quoted = false; }
+      else if (c === '"') quoted = true;
+      else if (c === "{" || c === "[") depth++;
+      else if ((c === "}" || c === "]") && --depth === 0) return i + 1;
+    }
+    return;
+  }
+  let i = start;
+  while (i < text.length && text[i] !== "," && text[i] !== "}" && !/\s/.test(text[i]!)) i++;
+  return i > start && i < text.length ? i : undefined;
+}
+type OverflowFrame =
+  | { kind: "notification" }
+  | { kind: "id"; id: number | string }
+  | { kind: "unknown" };
+function sniffOverflowFrame(head: string): OverflowFrame {
+  let i = 0;
+  while (i < head.length && /\s/.test(head[i]!)) i++;
+  if (head[i] !== "{") return { kind: "unknown" };
+  i++;
+  let foundId: number | string | undefined;
+  while (i < head.length) {
+    while (i < head.length && (/\s/.test(head[i]!) || head[i] === ",")) i++;
+    if (i >= head.length || head[i] === "}") break;
+    if (head[i] !== '"') break;
+    const key = readJsonStringToken(head, i);
+    if (!key) break;
+    i = key.next;
+    while (i < head.length && /\s/.test(head[i]!)) i++;
+    if (head[i] !== ":") break;
+    i++;
+    while (i < head.length && /\s/.test(head[i]!)) i++;
+    if (i >= head.length) break;
+    if (key.value === "method" || key.value === "params") return { kind: "notification" };
+    if (key.value === "id") {
+      if (head[i] === '"') {
+        const str = readJsonStringToken(head, i);
+        if (!str) break;
+        foundId = str.value;
+        i = str.next;
+        continue;
+      }
+      const num = /^-?(?:0|[1-9]\d*)(?=[,\s}])/.exec(head.slice(i));
+      if (!num) break;
+      const parsed = Number(num[0]);
+      if (Number.isSafeInteger(parsed)) foundId = parsed;
+      i += num[0].length;
+      continue;
+    }
+    const next = skipJsonValue(head, i);
+    if (next === undefined) break;
+    i = next;
+  }
+  return foundId !== undefined ? { kind: "id", id: foundId } : { kind: "unknown" };
+}
+function awaitHold(hold: (signal: AbortSignal) => Promise<boolean>, signal: AbortSignal) {
+  if (signal.aborted) return Promise.resolve(false);
+  return new Promise<boolean>((resolve, reject) => {
+    const onAbort = () => resolve(false);
+    signal.addEventListener("abort", onAbort, { once: true });
+    hold(signal).then(
+      value => { signal.removeEventListener("abort", onAbort); resolve(value); },
+      err => { signal.removeEventListener("abort", onAbort); if (signal.aborted) resolve(false); else reject(err); },
+    );
+  });
+}
 async function* frameChunks(line: string, signal: AbortSignal, submitted?: () => void) {
   for (let off = 0; off < line.length;) {
     signal.throwIfAborted();
@@ -90,7 +176,7 @@ export const isSignInRequired = (e: unknown) =>
   e instanceof AcpError && e.method !== "logout" && !verificationChallenge(e) && (e.code === -32000 || AUTH_GRANT_RE.test(acpErrorText(e)));
 export const isDiskFullError = (e: unknown) =>
   e instanceof DiskFullError
-  || (e instanceof ProcessExited ? !!classifyProcessExit(e.code, e.stderr)
+  || (e instanceof ProcessExited ? classifyProcessExit(e.code, e.stderr)?.message === copy.error.diskFull
     : e instanceof AcpError ? isDiskFullText(acpErrorText(e))
     : isDiskFullText(e instanceof Error ? e.message : ""));
 const UNEXPECTED_EXIT_RE = /exited unexpectedly/i;
@@ -129,20 +215,33 @@ export function authFailure(error: unknown) {
 }
 type AcpPhase = "idle" | "spawning" | "binding_credential" | "initializing" | "connected" | "exiting_grace" | "closing" | "closed";
 type Request = { resolve(result: Json): void; reject(error: unknown): void; acknowledge(): void };
+type StdoutLineState =
+  | { kind: "normal"; chunks: string[]; chars: number }
+  | { kind: "overflowing"; head: string };
+type InboundPhase = "pending" | "replied" | "cancelled";
+type InboundRequest = {
+  readonly key: string;
+  readonly id: Json;
+  readonly sid: string;
+  readonly abort: AbortController;
+  phase: InboundPhase;
+  counted: boolean;
+};
 
 export function createAcp(
   update: (params: Json) => void,
   disconnected: (reason?: Error) => void,
   requestChanged?: (sessionId: string, closed: boolean) => void,
 ) {
-  const life = new AbortController(), requests = new Map<number, Request>();
-  const permitted = new Map<string, AbortSignal>(), holds = new Map<string, () => Promise<boolean>>(), open = new Map<string, number>();
+  const life = new AbortController(), requests = new Map<number, Request>(), inbound = new Map<string, InboundRequest>();
+  const permitted = new Map<string, AbortSignal>(), holds = new Map<string, (signal: AbortSignal) => Promise<boolean>>(), open = new Map<string, number>();
   let id = 0, launch: Promise<Child> | undefined, child: Child | undefined, phase: AcpPhase = "idle";
   const isClosing = () => phase === "closing" || phase === "closed";
   const isStopping = () => phase === "exiting_grace" || isClosing();
   let ended = false, watchFailed = false, exitedPromise: Promise<void> | undefined;
   let exiting: Promise<Error> | undefined, exitFallback: Error | undefined, releaseGrace: (() => void) | undefined;
-  let closing: Promise<void> | undefined, writeQueue = Promise.resolve(), partial: string[] = [], stray = 0;
+  let closing: Promise<void> | undefined, writeQueue = Promise.resolve(), stray = 0;
+  let stdoutLine: StdoutLineState = { kind: "normal", chunks: [], chars: 0 };
   let stderrLines: string[] = [], stderrChars = 0, stderrPending = "", stderrOverflow = false, stderrOverflowTail = "", preAbortStderr = "";
   const stderrRedactor = createLineRedactor();
   function pushStderrLine(line: string) {
@@ -159,7 +258,7 @@ export function createAcp(
   }
   function commitPendingStderr() {
     if (stderrOverflow) {
-      const tail = stderrOverflowTail;
+      const tail = stderrRedactor.sanitizeOverflowTail(stderrOverflowTail);
       stderrPending = ""; stderrOverflow = false; stderrOverflowTail = "";
       stderrRedactor.observeOmitted(tail);
       pushStderrLine(OMITTED_STDERR_LINE);
@@ -181,11 +280,13 @@ export function createAcp(
   function appendStderrPiece(piece: string) {
     if (!piece) return;
     if (stderrOverflow) {
-      stderrOverflowTail = piece.length >= 96 ? piece.slice(-96) : stderrOverflowTail.slice(-(96 - piece.length)) + piece;
+      const next = piece.length >= 96 ? piece.slice(-96) : stderrOverflowTail.slice(-(96 - piece.length)) + piece;
+      stderrOverflowTail = stderrRedactor.sanitizeOverflowTail(next);
       return;
     }
     if (stderrPending.length + piece.length > MAX_STDERR_LINE_CHARS) {
-      stderrOverflowTail = piece.length >= 96 ? piece.slice(-96) : stderrPending.slice(-(96 - piece.length)) + piece;
+      const next = piece.length >= 96 ? piece.slice(-96) : stderrPending.slice(-(96 - piece.length)) + piece;
+      stderrOverflowTail = stderrRedactor.sanitizeOverflowTail(next);
       stderrPending = "";
       stderrOverflow = true;
     } else stderrPending += piece;
@@ -208,11 +309,57 @@ export function createAcp(
     exitedPromise = proc.exited.then(() => { ended = true; }, () => { watchFailed = true; });
     return exitedPromise;
   }
+  function rejectOverflowedRequest(head: string, fromSettle = false) {
+    const frame = sniffOverflowFrame(head);
+    if (frame.kind === "notification") return;
+    if (frame.kind === "id") {
+      const reqId = typeof frame.id === "number" ? frame.id
+        : typeof frame.id === "string" && /^\d+$/.test(frame.id) ? Number(frame.id)
+        : undefined;
+      if (reqId === undefined) return;
+      const req = requests.get(reqId);
+      if (!req) return;
+      requests.delete(reqId);
+      req.reject(new AgyError(copy.error.responseTooLarge));
+      return;
+    }
+    if (!fromSettle && requests.size > 0) {
+      closeQuietly("after an uncorrelatable oversized ACP response", new AgyError(copy.error.responseTooLarge));
+    }
+  }
+  function collectOverflowHead(segment: string) {
+    let head = "";
+    if (stdoutLine.kind === "normal") {
+      for (const c of stdoutLine.chunks) {
+        head += c.slice(0, OVERFLOW_HEAD_CHARS - head.length);
+        if (head.length >= OVERFLOW_HEAD_CHARS) break;
+      }
+    }
+    if (head.length < OVERFLOW_HEAD_CHARS) head += segment.slice(0, OVERFLOW_HEAD_CHARS - head.length);
+    return head;
+  }
+  function releaseInboundOpen(entry: InboundRequest) {
+    if (!entry.counted) return;
+    entry.counted = false;
+    const count = open.get(entry.sid);
+    if (!count) return;
+    if (count === 1) open.delete(entry.sid); else open.set(entry.sid, count - 1);
+    requestChanged?.(entry.sid, true);
+  }
 
   function settle(reason: Error) {
     if (!life.signal.aborted) life.abort(reason);
+    if (stdoutLine.kind === "overflowing") rejectOverflowedRequest(stdoutLine.head, true);
+    stdoutLine = { kind: "normal", chunks: [], chars: 0 };
+    for (const entry of inbound.values()) {
+      if (entry.phase === "pending") {
+        entry.phase = "cancelled";
+        entry.abort.abort(reason);
+      }
+    }
+    inbound.clear();
     for (const r of requests.values()) r.reject(reason);
-    requests.clear(); permitted.clear(); holds.clear(); open.clear(); partial.length = 0; stray = 0;
+    requests.clear(); permitted.clear(); holds.clear(); open.clear(); stray = 0;
   }
   function finish(reason: Error) {
     if (phase === "closed") return;
@@ -289,24 +436,53 @@ export function createAcp(
   function dispatch(frame: Json) {
     const { method, id: frameId, params = {} } = frame;
     if (typeof method === "string") {
-      if (frameId == null) { if (method === "session/update") update(params ?? {}); return; }
+      if (frameId == null) {
+        if (method === "session/update") { update(params ?? {}); return; }
+        if (method === "$/cancel_request" && params?.requestId !== undefined && params?.requestId !== null) {
+          const entry = inbound.get(String(params.requestId));
+          if (entry && entry.phase === "pending") {
+            entry.phase = "cancelled";
+            inbound.delete(entry.key);
+            entry.abort.abort(new AgyError("Request cancelled"));
+            releaseInboundOpen(entry);
+            void write(() => ({ id: entry.id, error: { code: -32800, message: "Request cancelled" } }))
+              .catch(() => closeQuietly("after cancel_request reply failed"));
+          }
+        }
+        return;
+      }
+      const key = String(frameId);
       if (method !== "session/request_permission") {
-        void write(() => ({ id: frameId, error: { code: -32601, message: "Unsupported client method" } }))
-          .catch(() => closeQuietly("after unsupported method reply"));
+        const entry: InboundRequest = { key, id: frameId, sid: "", abort: new AbortController(), phase: "pending", counted: false };
+        inbound.set(key, entry);
+        void write(() => {
+          if (entry.phase !== "pending") return;
+          entry.phase = "replied";
+          inbound.delete(key);
+          return { id: frameId, error: { code: -32601, message: "Unsupported client method" } };
+        }).finally(() => {
+          if (inbound.get(key) === entry) inbound.delete(key);
+        }).catch(() => closeQuietly("after unsupported method reply"));
         return;
       }
       const sid = params?.sessionId, current = permitted.get(sid), hold = !current ? holds.get(sid) : undefined;
+      const entry: InboundRequest = { key, id: frameId, sid, abort: new AbortController(), phase: "pending", counted: true };
+      inbound.set(key, entry);
       open.set(sid, (open.get(sid) ?? 0) + 1);
       requestChanged?.(sid, false);
       const answer = async () => {
-        const turn = hold ? await hold() ? permitted.get(sid) : undefined : current;
-        return write(() => ({ id: frameId, result: { outcome: turn && permitted.get(sid) === turn ? allow(params, turn) : { outcome: "cancelled" } } }));
+        const turn = hold ? (await awaitHold(hold, entry.abort.signal) ? permitted.get(sid) : undefined) : current;
+        if (entry.phase !== "pending") return;
+        return write(() => {
+          if (entry.phase !== "pending") return;
+          entry.phase = "replied";
+          inbound.delete(key);
+          return { id: frameId, result: { outcome: turn && permitted.get(sid) === turn ? allow(params, turn) : { outcome: "cancelled" } } };
+        });
       };
       void answer().finally(() => {
-        const count = open.get(sid);
-        if (!count) return;
-        if (count === 1) open.delete(sid); else open.set(sid, count - 1);
-        requestChanged?.(sid, true);
+        if (inbound.get(key) === entry) inbound.delete(key);
+        releaseInboundOpen(entry);
       }).catch(() => closeQuietly("after a permission reply failed"));
       return;
     }
@@ -321,13 +497,35 @@ export function createAcp(
     if (life.signal.aborted || isStopping()) return;
     let start = 0;
     for (let nl = chunk.indexOf("\n"); nl >= 0; nl = chunk.indexOf("\n", start)) {
+      if (stdoutLine.kind === "overflowing") {
+        const { head } = stdoutLine;
+        stdoutLine = { kind: "normal", chunks: [], chars: 0 };
+        stray = 0;
+        start = nl + 1;
+        console.warn("Antigravity dropped an oversized ACP stdout line.");
+        rejectOverflowedRequest(head);
+        if (life.signal.aborted || isStopping()) return;
+        continue;
+      }
+      const segLen = nl - start;
+      if (stdoutLine.chars + segLen > MAX_STDOUT_LINE_CHARS) {
+        const head = collectOverflowHead(chunk.slice(start, Math.min(nl, start + OVERFLOW_HEAD_CHARS)));
+        stdoutLine = { kind: "normal", chunks: [], chars: 0 };
+        stray = 0;
+        start = nl + 1;
+        console.warn("Antigravity dropped an oversized ACP stdout line.");
+        rejectOverflowedRequest(head);
+        if (life.signal.aborted || isStopping()) return;
+        continue;
+      }
       let line: string;
-      if (partial.length === 0) {
+      if (stdoutLine.chunks.length === 0) {
         line = chunk.slice(start, nl);
       } else {
-        partial.push(chunk.slice(start, nl));
-        line = partial.join("");
-        partial.length = 0;
+        stdoutLine.chunks.push(chunk.slice(start, nl));
+        line = stdoutLine.chunks.join("");
+        stdoutLine.chunks.length = 0;
+        stdoutLine.chars = 0;
       }
       start = nl + 1;
       if (!line || line.charCodeAt(0) !== 123 && !line.trim()) continue;
@@ -343,7 +541,16 @@ export function createAcp(
       dispatch(msg);
       if (life.signal.aborted || isStopping()) return;
     }
-    if (start < chunk.length) partial.push(chunk.slice(start));
+    if (start < chunk.length && stdoutLine.kind === "normal") {
+      const remLen = chunk.length - start;
+      if (stdoutLine.chars + remLen > MAX_STDOUT_LINE_CHARS) {
+        const head = collectOverflowHead(chunk.slice(start, Math.min(chunk.length, start + OVERFLOW_HEAD_CHARS)));
+        stdoutLine = { kind: "overflowing", head };
+      } else {
+        stdoutLine.chunks.push(chunk.slice(start));
+        stdoutLine.chars += remLen;
+      }
+    }
   }
   async function call(method: string, params: Json, signal?: AbortSignal, onWritten?: () => void, beforeWrite?: () => Error | undefined) {
     life.signal.throwIfAborted();
@@ -446,9 +653,18 @@ export function createAcp(
     get childExited() { return ended; },
     get pendingExit() { return ended ? undefined : exitedPromise; },
     hasOpenAgentRequests: (sid: string) => open.has(sid),
-    allowWhile(sid: string, signal: AbortSignal) { permitted.set(sid, signal); return () => { if (permitted.get(sid) === signal) permitted.delete(sid); }; },
+    allowWhile(sid: string, signal: AbortSignal) {
+      const prev = permitted.get(sid);
+      permitted.set(sid, signal);
+      return () => {
+        if (permitted.get(sid) === signal) {
+          if (prev && !prev.aborted) permitted.set(sid, prev);
+          else permitted.delete(sid);
+        }
+      };
+    },
     disallow(sid: string) { permitted.delete(sid); holds.delete(sid); },
-    holdPermissions(sid: string, hold?: () => Promise<boolean>) { if (hold) holds.set(sid, hold); else holds.delete(sid); },
+    holdPermissions(sid: string, hold?: (signal: AbortSignal) => Promise<boolean>) { if (hold) holds.set(sid, hold); else holds.delete(sid); },
     notify: (method: string, params: Json) => write(() => ({ method, params })),
   };
 }

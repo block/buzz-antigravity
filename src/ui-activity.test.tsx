@@ -6,7 +6,7 @@ import { Activity, cut, cutTail, type Conversation } from "./activity";
 import { formatContextNote, toTranscript } from "./activity-tab";
 import { transcriptSteps } from "./child-transcript";
 import { createStore } from "./config";
-import { boundedValue } from "./tools";
+import { boundedValue, extractSearchTitle, extractToolDiffs, stepFromUpdate, tailKept, type ToolSnapshot } from "./tools";
 import { ACTIVITY_KEY, type AnyRec, createBuzzHost, createMemoryAgentStore, createMockPluginUi, endTurn, flush, gate, onPrompt, resetDomEnv, seedSignedIn, toolCall, toolUpd, upd, useFakeClock, waitForDom, withHost } from "../test/harness.test-utils";
 
 afterEach(() => { cleanup(); resetDomEnv(); });
@@ -884,5 +884,273 @@ describe("Activity tab, Transcript, SettingsTab, Create & ProviderDialogBody", (
     } finally {
       clock.restore();
     }
+  });
+
+  it("extracts PascalCase paths, synthesizes fallback edit/write diffs while preserving native diffs, and isolates intra-turn terminal toolCallId reuse", () => {
+    const act = new Activity();
+    const agent = "owner/diff-agent";
+    act.record(agent, "c-diff", { type: "start", where: "#dev", conversation: true, asked: "edit files" }, "t1");
+
+    const hugeBefore = "A".repeat(12_000);
+    const hugeAfter = "B".repeat(12_000);
+    act.record(agent, "c-diff", {
+      type: "update",
+      data: {
+        sessionUpdate: "tool_call", toolCallId: "e-edit", name: "edit_file", kind: "edit",
+        rawInput: { Path: "/repo/big.ts", Target: hugeBefore, Replacement: hugeAfter },
+      },
+    }, "t1");
+    act.record(agent, "c-diff", {
+      type: "update",
+      data: {
+        sessionUpdate: "tool_call", toolCallId: "e-empty", name: "write_file", kind: "edit",
+        rawInput: { TargetFile: "/repo/empty.ts", Content: "" },
+      },
+    }, "t1");
+    act.record(agent, "c-diff", {
+      type: "update",
+      data: {
+        sessionUpdate: "tool_call", toolCallId: "e-multi", title: "Edit /repo/m.ts", kind: "edit",
+        rawInput: {
+          AbsolutePath: "/repo/m.ts",
+          ReplacementChunks: [
+            { TargetContent: "same", ReplacementContent: "same" },
+            { TargetContent: "old1", ReplacementContent: "new1" },
+            { TargetContent: "old2", ReplacementContent: "new2" },
+          ],
+        },
+      },
+    }, "t1");
+    act.record(agent, "c-diff", {
+      type: "update",
+      data: {
+        sessionUpdate: "tool_call", toolCallId: "e-native", name: "edit_file", kind: "edit",
+        rawInput: { Path: "/repo/n.ts", Target: "fallbackOld", Replacement: "fallbackNew" },
+        content: [{ type: "diff", path: "/repo/n.ts", oldText: "nativeOld", newText: "nativeNew" }],
+      },
+    }, "t1");
+    act.record(agent, "c-diff", {
+      type: "update",
+      data: {
+        sessionUpdate: "tool_call_update", toolCallId: "e-native", status: "completed",
+        rawInput: { Path: "/repo/n.ts", Target: "laterOld", Replacement: "laterNew" },
+      },
+    }, "t1");
+
+    act.record(agent, "c-diff", {
+      type: "update",
+      data: { sessionUpdate: "tool_call", toolCallId: "reuse-1", name: "read_file", kind: "read", rawInput: { Path: "/repo/first.ts" } },
+    }, "t1");
+    act.record(agent, "c-diff", {
+      type: "update",
+      data: { sessionUpdate: "tool_call_update", toolCallId: "reuse-1", status: "completed", output: "first-out" },
+    }, "t1");
+    act.record(agent, "c-diff", {
+      type: "update",
+      data: { sessionUpdate: "tool_call", toolCallId: "reuse-1", name: "write_file", kind: "edit", rawInput: { Path: "/repo/second.ts", EmptyFile: true } },
+    }, "t1");
+    const reusedBefore = toTranscript(act.conversations(agent)[0]!).turns[0]!.items.filter((i) => i.type === "tool" && i.toolCallId === "reuse-1");
+    act.record(agent, "c-diff", {
+      type: "update",
+      data: { sessionUpdate: "tool_call_update", toolCallId: "reuse-1", status: "failed", output: "second-err" },
+    }, "t1");
+
+    const items = toTranscript(act.conversations(agent)[0]!).turns[0]!.items.filter((i) => i.type === "tool");
+    expect(items.find((i) => i.toolCallId === "e-edit")).toMatchObject({
+      paths: ["/repo/big.ts"],
+      diffs: [{ path: "/repo/big.ts", oldText: hugeBefore, newText: hugeAfter }],
+    });
+    expect(items.find((i) => i.toolCallId === "e-empty")).toMatchObject({
+      paths: ["/repo/empty.ts"],
+      diffs: [{ path: "/repo/empty.ts", newText: "" }],
+    });
+    expect(items.find((i) => i.toolCallId === "e-multi")).toMatchObject({
+      paths: ["/repo/m.ts"],
+      diffs: [
+        { path: "/repo/m.ts", oldText: "old1", newText: "new1" },
+        { path: "/repo/m.ts", oldText: "old2", newText: "new2" },
+      ],
+    });
+    expect(items.find((i) => i.toolCallId === "e-native")?.diffs).toEqual([
+      { path: "/repo/n.ts", oldText: "nativeOld", newText: "nativeNew" },
+    ]);
+    const reused = items.filter((i) => i.toolCallId === "reuse-1");
+    expect([
+      reused.map((r) => [r.title, r.status, r.output, r.paths, r.diffs]),
+      new Set(reused.map((r) => r.id)).size,
+      reused.map((r) => r.id),
+    ]).toEqual([
+      [
+        ["Read", "completed", "first-out", ["/repo/first.ts"], []],
+        ["Write", "failed", "second-err", ["/repo/second.ts"], [{ path: "/repo/second.ts", newText: "" }]],
+      ],
+      2,
+      reusedBefore.map((r) => r.id),
+    ]);
+
+    expect(extractToolDiffs("read_file", { Path: "/repo/a.ts", Content: "x" })).toBeUndefined();
+    expect(extractToolDiffs("replace_file_content", { TargetFile: "/repo/a.ts", TargetContent: "x", ReplacementContent: "y" })).toEqual([
+      { path: "/repo/a.ts", oldText: "x", newText: "y" },
+    ]);
+
+    const snaps = new Map<string, ToolSnapshot>();
+    expect(stepFromUpdate({ sessionUpdate: "tool_call", toolCallId: "s1", title: "read_file", kind: "read", rawInput: { Path: "/repo/a.ts" } }, snaps)).toEqual({ tool: "Read", target: "a.ts" });
+    stepFromUpdate({ sessionUpdate: "tool_call_update", toolCallId: "s1", status: "completed" }, snaps);
+    expect(stepFromUpdate({ sessionUpdate: "tool_call", toolCallId: "s1", title: "write_file", kind: "edit", rawInput: { Path: "/repo/b.ts" } }, snaps)).toEqual({ tool: "Write", target: "b.ts" });
+  });
+
+  it("unwraps shell wrappers and lead-ins, scopes grep titles, and preserves NFKC Thai/Lao am and Sinhala conjuncts when slicing", () => {
+    const prog = (cmd: string) => stepFromUpdate(
+      { sessionUpdate: "tool_call", toolCallId: cmd, title: "run_command", kind: "execute", rawInput: { CommandLine: cmd } },
+      new Map(),
+    )?.target;
+    expect([
+      prog("stdbuf -oL cargo test"),
+      prog("setsid -f pytest"),
+      prog("caffeinate -i pnpm build"),
+      prog("ionice -c 2 -n 7 make"),
+      prog("/usr/bin/time -l -o timing.txt go test"),
+      prog("gtime -f %e rustc"),
+      prog("timeout -k 5 30 vitest"),
+      prog("gtimeout --foreground 10 node app.js"),
+      prog("env -i FOO=1 git status"),
+      prog('env -S "FOO=1 pytest -q"'),
+      prog("sudo -u root -E systemctl status"),
+      prog("nohup uv run"),
+      prog("arch -arm64 python3"),
+      prog("exec -a custom node"),
+      prog("command -p ls"),
+      prog("command -v rg"),
+      prog("builtin type foo"),
+      prog("bundle exec rspec"),
+      prog('script -q -c "pytest -q" /dev/null'),
+      prog("script -q /dev/null cargo check"),
+      prog("perl -e 'alarm shift; exec @ARGV' 30 cargo test"),
+      prog("fish -c 'rg needle'"),
+      prog("cd repo && mkdir -p dist && echo start && printf ok && date && true && : && pnpm build"),
+      prog("true && : && pwd"),
+      prog("echo hi > out.txt && pytest"),
+    ]).toEqual([
+      "cargo",
+      "pytest",
+      "pnpm",
+      "make",
+      "go",
+      "rustc",
+      "vitest",
+      "node",
+      "git",
+      "pytest",
+      "systemctl",
+      "uv",
+      "python3",
+      "node",
+      "ls",
+      "command",
+      "type",
+      "rspec",
+      "pytest",
+      "cargo",
+      "cargo",
+      "rg",
+      "pnpm",
+      "true, :, pwd",
+      "echo, pytest",
+    ]);
+
+    expect([
+      extractSearchTitle("grep_search", { Query: "needle", glob: "*.ts" }),
+      extractSearchTitle("grep_search", { Query: "needle", Includes: ["*.ts", "*.tsx"] }),
+      extractSearchTitle("grep_search", { Query: "needle", SearchPath: "/repo/src" }),
+      extractSearchTitle("grep_search", { Query: "needle", SearchPath: ".", glob: "*.rs" }),
+      extractSearchTitle("grep_search", { Query: "needle" }),
+    ]).toEqual([
+      "needle in *.ts",
+      "needle in *.ts, *.tsx",
+      "needle in src",
+      "needle in *.rs",
+      "needle",
+    ]);
+
+    const huge = "x".repeat(20_000) + "TAIL_OK";
+    expect(cut(huge, 10)).toBe("x".repeat(10));
+    expect(cutTail(huge, 10)).toBe("xxxTAIL_OK");
+    expect(tailKept(huge, 10)).toEqual({ text: "[Earlier output truncated]\n\nxxxTAIL_OK", cut: true });
+
+    const thaiNfkc = "ab\u0E04\u0E4D\u0E32cd";
+    expect(cut(thaiNfkc, 4)).toBe("ab");
+    expect(cutTail(thaiNfkc, 4)).toBe("cd");
+
+    const laoNfkc = "ab\u0E84\u0ECD\u0EB2cd";
+    expect(cut(laoNfkc, 4)).toBe("ab");
+    expect(cutTail(laoNfkc, 4)).toBe("cd");
+
+    const sinhala = "ab\u0D9A\u0DCA\u200D\u0DC2cd";
+    expect(cut(sinhala, 5)).toBe("ab");
+    expect(cutTail(sinhala, 5)).toBe("cd");
+  });
+
+  it("strips leaked SYSTEM_MESSAGE blocks across split chunks and usage updates and renders child system notices and CHECKPOINT compactions", () => {
+    const act = new Activity();
+    const agent = "owner/leak-agent";
+    act.record(agent, "c-leak", { type: "start", where: "#ops", conversation: true, asked: "run check" }, "t1");
+    act.record(agent, "c-leak", { type: "update", data: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Hello\nuse" } } }, "t1");
+    act.record(agent, "c-leak", { type: "update", data: { sessionUpdate: "usage_update", used: 120, size: 1000 } }, "t1");
+    act.record(agent, "c-leak", { type: "update", data: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "r\nThe following is a <SYSTEM_MESSAGE>\n<SYSTEM_MESSAGE>\n[Message] sender=system content=Background " } } }, "t1");
+    act.record(agent, "c-leak", { type: "update", data: { sessionUpdate: "usage_update", used: 140, size: 1000 } }, "t1");
+    act.record(agent, "c-leak", { type: "update", data: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "task done\n</SYS" } } }, "t1");
+    act.record(agent, "c-leak", { type: "update", data: { sessionUpdate: "usage_update", used: 160, size: 1000 } }, "t1");
+    act.record(agent, "c-leak", { type: "update", data: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "TEM_MESSAGE>\nDone!\nuser" } } }, "t1");
+    act.record(agent, "c-leak", { type: "finish", outcome: "done" }, "t1");
+
+    act.record(agent, "c-leak-crlf", { type: "start", where: "#ops", conversation: true, asked: "crlf" }, "t2");
+    act.record(agent, "c-leak-crlf", { type: "update", data: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "user\r\nThe following is a <SYSTEM_MESSAGE>\r\n[Message] sender=system content=Start ping\r\n</SYSTEM_MESSAGE>\r\n\r\nReply" } } }, "t2");
+    act.record(agent, "c-leak-crlf", { type: "finish", outcome: "done" }, "t2");
+
+    act.record(agent, "c-normal", { type: "start", where: "#ops", conversation: true, asked: "normal" }, "t3");
+    act.record(agent, "c-normal", { type: "update", data: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Hello\nuser\njust normal text" } } }, "t3");
+    act.record(agent, "c-normal", { type: "finish", outcome: "done" }, "t3");
+
+    const summarize = (key: string) => act.conversations(agent).find((c) => c.key === key)!.turns[0]!.steps
+      .map((s) => s.kind === "text" ? [s.kind, s.text] : s.kind === "notice" ? [s.kind, s.title, s.description] : [s.kind]);
+    expect([summarize("c-leak"), summarize("c-leak-crlf"), summarize("c-normal")]).toEqual([
+      [
+        ["text", "Hello"],
+        ["notice", "System notice", "Background task done"],
+        ["text", "Done!\nuser"],
+      ],
+      [
+        ["notice", "System notice", "Start ping"],
+        ["text", "Reply"],
+      ],
+      [
+        ["text", "Hello\nuser\njust normal text"],
+      ],
+    ]);
+
+    const env = (sender: string, body: string) =>
+      `The following is a <SYSTEM_MESSAGE> that was delivered to you.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-28T12:00:00Z sender=${sender} priority=MESSAGE_PRIORITY_HIGH content=${body}\n</SYSTEM_MESSAGE>`;
+    const childTr = [
+      JSON.stringify({ step_index: 0, type: "SYSTEM_MESSAGE", content: env("parent-1", "initial task") }),
+      JSON.stringify({ step_index: 1, type: "SYSTEM_MESSAGE", content: env("system", "Timer fired") }),
+      JSON.stringify({ step_index: 2, type: "SYSTEM_MESSAGE", content: env("conv-1/task-3", "Task finished") }),
+      JSON.stringify({ step_index: 3, type: "SYSTEM_MESSAGE", content: env("peer-uuid", "Please verify") }),
+      JSON.stringify({ step_index: 4, type: "CHECKPOINT" }),
+      JSON.stringify({ step_index: 5, type: "PLANNER_RESPONSE", status: "DONE", tool_calls: [{ name: "run_command", args: { CommandLine: "echo hi" } }] }),
+      JSON.stringify({ step_index: 6, type: "CHECKPOINT" }),
+      JSON.stringify({ step_index: 7, type: "RUN_COMMAND", status: "DONE", content: "hi" }),
+    ].join("\n") + "\n";
+    expect(transcriptSteps(childTr, "c-notice", "initial task", true).map((s) =>
+      s.kind === "notice" ? [s.kind, s.title, s.description]
+        : s.kind === "asked" ? [s.kind, s.text]
+          : s.kind === "tool" ? [s.kind, s.name, s.status, s.result]
+            : [s.kind])).toEqual([
+      ["notice", "System notice", "Timer fired"],
+      ["notice", "System notice", "Task finished"],
+      ["asked", "Please verify"],
+      ["notice", "Compact context", undefined],
+      ["tool", "echo hi", "completed", "hi"],
+      ["notice", "Compact context", undefined],
+    ]);
   });
 });
