@@ -27,7 +27,9 @@ const seedAgentState = () => {
   if (account) {
     putAgentState(`${STORE}/auth`, JSON.stringify(account.auth));
     if (account.signedIn) putAgentState(`${STORE}/signed-in`, JSON.stringify(account.auth));
-    if (account.models) putAgentState(`${STORE}/models`, JSON.stringify({ auth: account.auth, ...(typeof account.models === "object" ? account.models : catalog) }));
+    const ver = version && version !== "checking" ? { version } : {};
+    if (account.models) putAgentState(`${STORE}/models`, JSON.stringify({ auth: account.auth, refreshedAt: Date.now(), ...ver, ...(typeof account.models === "object" ? account.models : catalog) }));
+    else if (account.signedIn) putAgentState(`${STORE}/models`, JSON.stringify({ auth: account.auth, models: [], refreshedAt: Date.now(), ...ver }));
   }
   if (!fixture.activity) return;
   const ch = state.channels["lantern-dev"].id, another = Boolean(fixture.activity.anotherConversation);
@@ -85,6 +87,8 @@ function subagentSessionFiles(input) {
     { step_index: 2, type: "GENERIC", status: "RUNNING", content: "Preview health check started." },
     { step_index: 3, type: "ERROR_MESSAGE", error: subagentError },
     { step_index: 4, type: "PLANNER_RESPONSE", status: "FAILED", content: subagentStepText },
+    { step_index: 5, type: "CHECKPOINT" },
+    { step_index: 6, type: "SYSTEM_MESSAGE", content: "<SYSTEM_MESSAGE>\n[Message] sender=system content=Health probe checkpoint recorded.\n</SYSTEM_MESSAGE>" },
   ].map((r) => JSON.stringify(r));
   return [`R ${acpRoot}`, put(`brain/${childId}/.system_generated/messages/launch-1.json`, launch), "T", ...rows].join("\n");
 }

@@ -4,12 +4,12 @@ import type { Json, Step } from "./host";
 import {
   MAX_DESCENDANT_DEPTH, MAX_INBOX_DIR, MAX_MESSAGES, PROBE_BYTE_BUDGET, PROBE_CHILD_CAP, SWARM_MAX_MEMBERS,
   aliveChildren, capturePendingReplyBaseline, childLaunches, childRosterIds, childTranscriptFinalized,
-  deadMembers, decode, evaluateDescendantChild, hasLiveSwarmRoster, hasParentSentAfterReport, idleInboxIds,
-  inboxUnreadWake, isNativeId, isStoppedByNotice, isTranscriptPlannerFinal, latestPlannerModel, latestStopNotice,
-  liveSwarmMembers, liveWorkAtIdle, mergeSessionFilesPages, omittedMessagesRead,
-  parkedMembers, parseSessionFiles, parseSessionTranscript, pendingBackgroundTasks, pendingReply, prioritizeProbeChildren,
-  reconcileChildren, restingMembers, sessionFilesCursor, swarmWorkerProgress, transcriptSteps, unreadMessageFiles,
-  workingSwarmMembers,
+  classifyParentMessage, cutEditStepIndices, deadMembers, decode, evaluateDescendantChild, hasChildOpenWork,
+  hasLiveSwarmRoster, idleInboxIds, inboxUnreadWake, isNativeId, isStoppedByNotice, isTranscriptPlannerFinal,
+  latestPlannerModel, latestStopNotice, liveSwarmMembers, liveWorkAtIdle, mergeSessionFilesPages, omittedMessagesRead,
+  parkedMembers, parseFullTranscriptSteps, parseSessionFiles, parseSessionTranscript, pendingBackgroundTasks,
+  pendingReply, prioritizeProbeChildren, reconcileChildren, restingMembers, sessionFilesCursor, swarmWorkerProgress,
+  transcriptSteps, unreadMessageFiles, workingSwarmMembers,
   type ChildRoster, type PendingReplyBaseline, type ReleasedCommands, type SessionFile, type SessionFiles,
 } from "./state";
 import { cut, fields } from "./tools";
@@ -20,8 +20,70 @@ type Command = (input: string) => Promise<string | null>;
 type Entry = SessionFiles["messages"][number];
 type Budget = { readonly exceeded: boolean; charge(n: number): void };
 
-const ROSTER_LIMIT = 262_144, TRANSCRIPT_TAIL_LIMIT = 262_144, BOARD_LIMIT = 4 * 1024 * 1024, decoder = new TextDecoder();
+const ROSTER_LIMIT = 262_144, TRANSCRIPT_TAIL_LIMIT = 262_144, BOARD_LIMIT = 4 * 1024 * 1024, FULL_TRANSCRIPT_LIMIT = 16 * 1024 * 1024, decoder = new TextDecoder();
+const INBOX_FILE_CACHE_MAX_ENTRIES = 8192, INBOX_FILE_CACHE_MAX_BYTES = 16 * 1024 * 1024, PARENT_INBOX_CACHE_MAX = 16;
 const mTimes = (list: readonly Entry[]) => new Map(list.flatMap(({ name, mtimeMs }) => mtimeMs === undefined ? [] : [[name, mtimeMs] as const]));
+const rosterModel = (entry?: Json) =>
+  (typeof entry?.applied_model === "string" && entry.applied_model.trim())
+  || (typeof entry?.model === "string" && entry.model.trim())
+  || undefined;
+function rosterModels(raw?: string) {
+  const out = new Map<string, string>(), rows = fields(decode(raw)?.members);
+  if (!rows) return out;
+  for (const val of Object.values(rows)) {
+    const entry = fields(val), id = typeof entry?.conversation_id === "string" ? entry.conversation_id : undefined;
+    const model = rosterModel(entry);
+    if (id && model) out.set(id, model);
+  }
+  return out;
+}
+type ParentInboxCacheEntry = {
+  stamps: Map<string, string>;
+  latestStop?: { name: string; raw: string; time: number };
+  latestReports: Map<string, { name: string; raw: string; time: number }>;
+  latestIdleReports: Map<string, { name: string; raw: string; time: number }>;
+  undatedReports: Map<string, { name: string; raw: string }[]>;
+  senderEntries: Map<string, { name: string; raw: string }>;
+  unreadable?: { name: string; raw: string };
+  invalidReport?: { name: string; raw: string };
+};
+const freshParentSummary = (): ParentInboxCacheEntry => ({
+  stamps: new Map(), latestReports: new Map(), latestIdleReports: new Map(), undatedReports: new Map(), senderEntries: new Map(),
+});
+function foldParentMessage(summary: ParentInboxCacheEntry, name: string, raw: string) {
+  const info = classifyParentMessage(raw);
+  if (info.unreadable) {
+    summary.unreadable ??= { name, raw };
+    return;
+  }
+  if (!info.validReport) summary.invalidReport ??= { name, raw };
+  if (info.stopTime !== undefined && (!summary.latestStop || info.stopTime >= summary.latestStop.time)) {
+    summary.latestStop = { name, raw, time: info.stopTime };
+  }
+  if (info.reportId !== undefined) {
+    if (info.reportTime !== undefined) {
+      const target = info.reportIdle ? summary.latestIdleReports : summary.latestReports;
+      const prev = target.get(info.reportId);
+      if (!prev || info.reportTime >= prev.time) target.set(info.reportId, { name, raw, time: info.reportTime });
+    } else {
+      const list = summary.undatedReports.get(info.reportId);
+      const item = { name, raw };
+      if (list) list.push(item); else summary.undatedReports.set(info.reportId, [item]);
+    }
+  }
+  if (info.sender && !summary.senderEntries.has(info.sender)) summary.senderEntries.set(info.sender, { name, raw });
+}
+function materializeParentSummary(summary: ParentInboxCacheEntry) {
+  const out = new Map<string, string>();
+  if (summary.unreadable) out.set(summary.unreadable.name, summary.unreadable.raw);
+  if (summary.invalidReport) out.set(summary.invalidReport.name, summary.invalidReport.raw);
+  if (summary.latestStop) out.set(summary.latestStop.name, summary.latestStop.raw);
+  for (const e of summary.latestReports.values()) out.set(e.name, e.raw);
+  for (const e of summary.latestIdleReports.values()) out.set(e.name, e.raw);
+  for (const list of summary.undatedReports.values()) for (const e of list) out.set(e.name, e.raw);
+  for (const e of summary.senderEntries.values()) out.set(e.name, e.raw);
+  return out;
+}
 const unavailable = (kind = "") => new Error(`Antigravity ${kind}session files are unavailable.`);
 const createBudget = (): Budget => {
   let rem = PROBE_BYTE_BUDGET;
@@ -71,13 +133,42 @@ function createReader(command?: Command, read?: Reader) {
     const raw = await call(`${sessionId} ~\n`, signal);
     return raw === null ? undefined : parseSessionTranscript(raw)?.transcript;
   }
+  const entryStamp = (e: Entry) => e.mtimeMs === undefined ? undefined : `${e.path}:${e.mtimeMs}:${e.size ?? ""}`;
+  const inboxFileCache = new Map<string, { stamp: string; text: string; bytes: number }>();
+  let inboxCacheBytes = 0;
+  const parentInboxCache = new Map<string, ParentInboxCacheEntry>();
+
+  function putInboxCache(path: string, stamp: string, body: string, byteLength: number) {
+    const prev = inboxFileCache.get(path);
+    if (prev) { inboxCacheBytes -= prev.bytes; inboxFileCache.delete(path); }
+    while (inboxFileCache.size >= INBOX_FILE_CACHE_MAX_ENTRIES || inboxFileCache.size > 0 && inboxCacheBytes + byteLength > INBOX_FILE_CACHE_MAX_BYTES) {
+      const oldestKey = inboxFileCache.keys().next().value!;
+      inboxCacheBytes -= inboxFileCache.get(oldestKey)!.bytes;
+      inboxFileCache.delete(oldestKey);
+    }
+    if (byteLength <= INBOX_FILE_CACHE_MAX_BYTES) {
+      inboxFileCache.set(path, { stamp, text: body, bytes: byteLength });
+      inboxCacheBytes += byteLength;
+    }
+  }
   async function text(entry: Entry, root: string, signal: AbortSignal, budget?: Budget) {
     if (!read) throw unavailable();
     budget?.charge(0);
+    const stamp = entry.name !== "read" && entry.path.includes("/messages/") ? entryStamp(entry) : undefined;
+    if (stamp !== undefined) {
+      const hit = inboxFileCache.get(entry.path);
+      if (hit && hit.stamp === stamp) {
+        inboxFileCache.delete(entry.path);
+        inboxFileCache.set(entry.path, hit);
+        return hit.text;
+      }
+    }
     const data = await withSignal(read(entry.path, root, signal), signal);
     if (data.byteLength > 1_048_576) throw new Error("Antigravity session file is too large.");
     budget?.charge(data.byteLength);
-    return decoder.decode(data);
+    const decoded = decoder.decode(data);
+    if (stamp !== undefined) putInboxCache(entry.path, stamp, decoded, data.byteLength);
+    return decoded;
   }
   async function texts(entries: readonly Entry[], root: string, signal: AbortSignal, budget?: Budget, concurrency = 8) {
     if (!entries.length) return new Map<string, string>();
@@ -88,6 +179,59 @@ function createReader(command?: Command, read?: Reader) {
     const load = async (e: Entry) => [e.name, await text(e, root, sig, budget)] as const;
     try { return new Map(await Promise.all(entries.map(e => lim ? lim(() => load(e), sig) : load(e)))); }
     catch (err) { batch.abort(); throw err; }
+  }
+  async function readParentInboxReports(id: string, files: SessionFiles, signal: AbortSignal, budget?: Budget) {
+    const cacheKey = `${files.root}/${id}`;
+    const reportFiles = files.messages.filter(f => f.name !== "read");
+    if (!reportFiles.length) {
+      parentInboxCache.delete(cacheKey);
+      return new Map<string, string>();
+    }
+    const byName = new Map(reportFiles.map(f => [f.name, f] as const));
+    const prev = parentInboxCache.get(cacheKey);
+    let summary: ParentInboxCacheEntry | undefined;
+    if (prev) {
+      let valid = true;
+      for (const [name, stamp] of prev.stamps) {
+        const cur = byName.get(name);
+        if (!cur || entryStamp(cur) !== stamp) { valid = false; break; }
+      }
+      if (valid) summary = prev;
+    }
+    if (!summary) summary = freshParentSummary();
+    const added = reportFiles.filter(f => !summary.stamps.has(f.name));
+    if (added.length) {
+      const loaded = await texts(added, files.root, signal, budget, 3);
+      for (const entry of added) {
+        const raw = loaded.get(entry.name);
+        if (raw === undefined) continue;
+        foldParentMessage(summary, entry.name, raw);
+        const stamp = entryStamp(entry);
+        if (stamp !== undefined) summary.stamps.set(entry.name, stamp);
+      }
+    }
+    const out = materializeParentSummary(summary);
+    if (added.some(e => entryStamp(e) === undefined)) {
+      parentInboxCache.delete(cacheKey);
+    } else {
+      parentInboxCache.delete(cacheKey);
+      parentInboxCache.set(cacheKey, summary);
+      if (parentInboxCache.size > PARENT_INBOX_CACHE_MAX) {
+        parentInboxCache.delete(parentInboxCache.keys().next().value!);
+      }
+    }
+    return out;
+  }
+  async function readFullTranscriptSteps(root: string, childId: string, wanted: ReadonlySet<number>, signal: AbortSignal) {
+    if (!wanted.size || !read) return;
+    const path = `${root}/brain/${childId}/.system_generated/logs/transcript_full.jsonl`;
+    try {
+      const data = await withSignal(read(path, root, signal), signal);
+      if (data.byteLength > FULL_TRANSCRIPT_LIMIT) return;
+      return parseFullTranscriptSteps(decoder.decode(data), wanted);
+    } catch {
+      signal.throwIfAborted();
+    }
   }
   async function unread(files: SessionFiles, cwd: string, signal: AbortSignal, budget?: Budget) {
     const fail = { messages: new Map<string, string>(), receiptsUnavailable: true, omittedAllRead: false };
@@ -144,7 +288,6 @@ function createReader(command?: Command, read?: Reader) {
     };
   }
   const terminalRecords = new Map<string, Map<string, { stamp: string; body: string }>>();
-  const entryStamp = (e: Entry) => e.mtimeMs === undefined ? undefined : `${e.path}:${e.mtimeMs}:${e.size ?? ""}`;
   const getTerminalCache = (cacheKey: string, currentNames: ReadonlySet<string>) => {
     let verified = terminalRecords.get(cacheKey);
     if (!verified) {
@@ -190,7 +333,7 @@ function createReader(command?: Command, read?: Reader) {
       if (!obs) { unknown = true; continue; }
       const direct = evaluateDescendantChild({
         parentId, ancestorIds: [rootId, ...chain], parentMessages: parentInbox, parentMtimes, parentMessagesComplete: parentFiles.messagesComplete,
-        inheritedStop, childId: entry.name, record: rec, inbox: obs.inbox,
+        inheritedStop, childId: entry.name, record: rec, inbox: obs.inbox, transcript: obs.files.transcript,
         step: Number.isFinite(obs.step) ? obs.step : undefined, wake: obs.wake, noTranscript: obs.noTranscript,
         processStartedAt: state.processStartedAt, now: state.now,
       });
@@ -216,23 +359,23 @@ function createReader(command?: Command, read?: Reader) {
     const r = await inbox(id, cwd, signal).catch(() => undefined);
     if (r) return capturePendingReplyBaseline(r.messages, r.files.transcript, r.receiptsUnavailable, includeUser);
   }
-  async function pendingState(id: string, cwd: string, signal: AbortSignal, base?: PendingReplyBaseline, includeUser = false) {
+  async function pendingState(id: string, cwd: string, signal: AbortSignal, base?: PendingReplyBaseline, includeUser = false, since?: number) {
     const r = await inbox(id, cwd, signal).catch(() => undefined);
     if (!r) return { status: "unknown" as const };
-    if (pendingReply(r.messages, r.files.transcript, undefined, r.receiptsUnavailable, base, includeUser))
+    if (pendingReply(r.messages, r.files.transcript, since, r.receiptsUnavailable, base, includeUser))
       return { status: "pending" as const, transcript: r.files.transcript };
     const badMessage = [...r.messages].some(([k, v]) => k !== "read" && !decode(v));
     if (r.receiptsUnavailable || r.files.messagesOverLimit || !r.omittedAllRead || badMessage)
       return { status: "unknown" as const, transcript: r.files.transcript };
     return { status: "clear" as const, transcript: r.files.transcript };
   }
-  async function pending(id: string, cwd: string, signal: AbortSignal, base?: PendingReplyBaseline, includeUser = false) {
-    return (await pendingState(id, cwd, signal, base, includeUser)).status === "pending";
+  async function pending(id: string, cwd: string, signal: AbortSignal, base?: PendingReplyBaseline, includeUser = false, since?: number) {
+    return (await pendingState(id, cwd, signal, base, includeUser, since)).status === "pending";
   }
   let liveRound = 0;
   async function live(
     id: string, signal: AbortSignal, base?: PendingReplyBaseline,
-    processStartedAt?: number, now?: number, released?: ReleasedCommands,
+    processStartedAt?: number, now?: number, released?: ReleasedCommands, since?: number,
   ) {
     if (!command || !read || !isNativeId(id)) return "idle" as const;
     const budget = createBudget();
@@ -253,10 +396,22 @@ function createReader(command?: Command, read?: Reader) {
         if (s !== undefined && terminalRecord(name, body)) verified.set(name, { stamp: s, body });
       }
       const full = hasLiveSwarmRoster(members) || aliveChildren(children).some(c => !swarmIds.has(c)) || pendingBackgroundTasks(files.transcript, new Map(), 0, released).length > 0;
+      const canSummarizeParent = !files.messagesOverLimit && !files.omittedMessages.length;
       const obs = full
-        ? await texts(files.messages, files.root, signal, budget, 3).then(
-          messages => ({ messages, omittedAllRead: files.messagesComplete, receiptsUnavailable: files.receiptsUnavailable }),
-          err => { if (budget.exceeded) throw err; return { messages: new Map<string, string>(), omittedAllRead: false, receiptsUnavailable: true }; })
+        ? await (async () => {
+          if (canSummarizeParent) {
+            const summary = await readParentInboxReports(id, files, signal, budget);
+            const unreadObs = await unread(files, files.root, signal, budget);
+            const merged = new Map(summary);
+            for (const [k, v] of unreadObs.messages) merged.set(k, v);
+            return { messages: merged, omittedAllRead: unreadObs.omittedAllRead, receiptsUnavailable: unreadObs.receiptsUnavailable };
+          }
+          const messages = await texts(files.messages, files.root, signal, budget, 3);
+          return { messages, omittedAllRead: files.messagesComplete, receiptsUnavailable: files.receiptsUnavailable };
+        })().catch(err => {
+          if (budget.exceeded) throw err;
+          return { messages: new Map<string, string>(), omittedAllRead: false, receiptsUnavailable: true };
+        })
         : await unread(files, files.root, signal, budget);
       const { messages, receiptsUnavailable } = obs;
       const plan = prioritizeProbeChildren(idleInboxIds({ messages, members, children }), new Set(), swarmIds);
@@ -281,7 +436,7 @@ function createReader(command?: Command, read?: Reader) {
       for (const [c, o] of observed) {
         const isParkedSwarm = parkedSwarmIds.has(c);
         if (swarmIds.has(c) && !isParkedSwarm || !o.files.children.length) continue;
-        if (!isParkedSwarm && hasParentSentAfterReport(id, c, messages, o.inbox, msgMtimes)) continue;
+        if (!isParkedSwarm && hasChildOpenWork(id, c, messages, o.inbox, msgMtimes, o.files.transcript, wakes.get(c))) continue;
         const step = steps.get(c), wake = wakes.get(c), noTr = noTranscript.has(c);
         if (isStoppedByNotice(rootStop, o.inbox, step, wake, false, now) || isStoppedByNotice(processStartedAt, o.inbox, step, wake, true, now, noTr)) continue;
         const res = await descendantWork(id, files.root, [c], o.files, o.inbox, rootStop, signal, budget, {
@@ -297,8 +452,8 @@ function createReader(command?: Command, read?: Reader) {
         childSteps: steps, childUnreadWake: wakes, childNoTranscript: noTranscript,
         childTranscripts, childMessagesIncomplete,
         childDescendantsLive, childDescendantsUnknown, messageMtimes: msgMtimes, processStartedAt, now,
-        releasedCommands: released,
-      }, base);
+        releasedCommands: released, pendingReplySince: since,
+      }, base, since);
       return work === "idle" && (plan.truncated || childPlan.truncated || budget.exceeded) ? "unknown" as const : work;
     } catch (err) {
       if (budget.exceeded) return "unknown" as const;
@@ -325,19 +480,21 @@ function createReader(command?: Command, read?: Reader) {
     }
     const plan = prioritizeProbeChildren(unchecked, trackedIds, eligible, PROBE_CHILD_CAP, offset, unresolvedIds);
     const unlisted = prioritizeProbeChildren([...eligible].filter(c => !byName.has(c)), trackedIds, eligible, PROBE_CHILD_CAP, offset, unresolvedIds);
-    const childSteps = new Map<string, number>(), childUnreadWake = new Map<string, boolean>(), childNoTranscript = new Set<string>(), tokens = new Map<string, string>();
+    const childSteps = new Map<string, number>(), childUnreadWake = new Map<string, boolean>(), childNoTranscript = new Set<string>(), childTranscripts = new Map<string, string>(), tokens = new Map<string, string>();
     const observed = new Map<string, { files: SessionFiles; inbox: ReadonlyMap<string, string> }>();
+    const canReadReports = !files.messagesOverLimit && !files.omittedMessages.length;
     const reportFiles = files.messages.filter(f => f.name !== "read"), obs = new Map<string, Promise<void>>();
     let reportsTask: Promise<Map<string, string> | undefined> | undefined, truncated = unlisted.truncated;
     const inspect = (c: string) => {
       if (signal.aborted || obs.has(c)) return;
       if (obs.size >= PROBE_CHILD_CAP) { truncated = true; return; }
-      if (files.messagesComplete && reportFiles.length) reportsTask ??= texts(reportFiles, files.root, signal, budget, 3).catch(() => undefined);
+      if (canReadReports && reportFiles.length) reportsTask ??= readParentInboxReports(id, files, signal, budget).catch(() => undefined);
       obs.set(c, (async () => {
         const r = budget.exceeded ? undefined : await observe(id, [c], files.root, signal, budget).catch(() => undefined);
         if (!r) { failedChildren.add(c); return; }
         inboxes.set(c, r.inbox);
         observed.set(c, { files: r.files, inbox: r.inbox });
+        childTranscripts.set(c, r.files.transcript);
         if (Number.isFinite(r.step)) childSteps.set(c, r.step);
         if (r.wake !== undefined) childUnreadWake.set(c, r.wake);
         if (r.noTranscript) childNoTranscript.add(c);
@@ -358,13 +515,13 @@ function createReader(command?: Command, read?: Reader) {
       }
       if (eligible.has(c) || !members.has(c) && aliveChildren(new Map([[c, raw]])).length) inspect(c);
     }));
-    const reports = reportsTask ? await reportsTask : obs.size > 0 && files.messagesComplete ? new Map<string, string>() : undefined;
+    const reports = reportsTask ? await reportsTask : obs.size > 0 && canReadReports ? new Map<string, string>() : undefined;
     if (obs.size) await Promise.all(obs.values());
     if (signal.aborted) return {};
     const msgMtimes = mTimes(files.messages), rootStop = reports ? latestStopNotice(reports) : -Infinity;
     const childDescendantsLive = new Set<string>(), childDescendantsUnknown = new Set<string>();
     if (reports) for (const [c, o] of observed) {
-      if (members.has(c) || !o.files.children.length || hasParentSentAfterReport(id, c, reports, o.inbox, msgMtimes)) continue;
+      if (members.has(c) || !o.files.children.length || hasChildOpenWork(id, c, reports, o.inbox, msgMtimes, o.files.transcript, childUnreadWake.get(c))) continue;
       const step = childSteps.get(c), wake = childUnreadWake.get(c), noTr = childNoTranscript.has(c);
       if (isStoppedByNotice(rootStop, o.inbox, step, wake, false, now) || isStoppedByNotice(processStartedAt, o.inbox, step, wake, true, now, noTr)) continue;
       const res = await descendantWork(id, files.root, [c], o.files, o.inbox, rootStop, signal, budget, {
@@ -379,7 +536,7 @@ function createReader(command?: Command, read?: Reader) {
       }
     }
     const children = reconcileChildren(id, tracked, reports, records, inboxes, roster, {
-      messageMtimes: msgMtimes, processStartedAt, childSteps, childUnreadWake, childNoTranscript,
+      messageMtimes: msgMtimes, processStartedAt, childSteps, childUnreadWake, childNoTranscript, childTranscripts,
       childDescendantsLive, childDescendantsUnknown, failedChildren,
       reportsFailed: reportsTask !== undefined && !reports, budgetExceeded: plan.truncated || truncated || budget.exceeded, now,
     });
@@ -487,18 +644,22 @@ function createReader(command?: Command, read?: Reader) {
         if (!l.transcript) return;
         const launchMsgs = await texts(l.messages, l.root, sig), launch = childLaunches(id, launchMsgs).find(r => calls.has(r.id));
         if (!launch) return;
-        let done = false;
+        let done = false, rosterText: string | undefined;
         try {
-          const r = await (rosterTask ??= rosterOf(parent, sig));
-          if (childRosterIds(r).has(c)) done = deadMembers(r).has(c) || terminalRecord(c, await text(file, parent.root, sig), false);
+          rosterText = await (rosterTask ??= rosterOf(parent, sig));
+          if (childRosterIds(rosterText).has(c)) done = deadMembers(rosterText).has(c) || terminalRecord(c, await text(file, parent.root, sig), false);
           else {
-            const reports = await (box ??= texts(parent.messages, parent.root, sig));
-            done = childTranscriptFinalized(id, c, await text(file, parent.root, sig), reports, launchMsgs, parentMtimes);
+            const reports = await (box ??= !parent.messagesOverLimit && !parent.omittedMessages.length
+              ? readParentInboxReports(id, parent, sig)
+              : texts(parent.messages, parent.root, sig));
+            done = childTranscriptFinalized(id, c, await text(file, parent.root, sig), reports, launchMsgs, parentMtimes, l.transcript, unreadWake(l, launchMsgs));
           }
         } catch { sig.throwIfAborted(); }
-        const rows = transcriptSteps(l.transcript, c, launch.prompt, done, (l.transcriptBytes ?? 0) > TRANSCRIPT_TAIL_LIMIT);
+        const wantedFull = cutEditStepIndices(l.transcript);
+        const fullSteps = wantedFull.size ? await readFullTranscriptSteps(parent.root, c, wantedFull, sig) : undefined;
+        const rows = transcriptSteps(l.transcript, c, launch.prompt, done, (l.transcriptBytes ?? 0) > TRANSCRIPT_TAIL_LIMIT, fullSteps);
         if (!rows.length) return;
-        const model = latestPlannerModel(l.transcript);
+        const model = rosterModels(rosterText).get(c) ?? latestPlannerModel(l.transcript);
         return {
           id: launch.id,
           rows: [{ kind: "notice" as const, severity: "info" as const, title: copy.activity.childSteps, ...(model && { description: model }) }, ...rows],
@@ -547,9 +708,11 @@ function createReader(command?: Command, read?: Reader) {
       const results = await Promise.all(workers.map(async ({ name, c, entry }) => {
         const rawText = await call(`${id} ~${c}\n`, sig), l = rawText === null ? undefined : parseSessionTranscript(rawText);
         if (l?.root !== parent.root) throw unavailable("swarm ");
-        const brief = briefs.get(name) ?? "", rows = transcriptSteps(l.transcript, c, brief, ended.has(c), (l.transcriptBytes ?? 0) > TRANSCRIPT_TAIL_LIMIT);
+        const wantedFull = cutEditStepIndices(l.transcript);
+        const fullSteps = wantedFull.size ? await readFullTranscriptSteps(parent.root, c, wantedFull, sig) : undefined;
+        const brief = briefs.get(name) ?? "", rows = transcriptSteps(l.transcript, c, brief, ended.has(c), (l.transcriptBytes ?? 0) > TRANSCRIPT_TAIL_LIMIT, fullSteps);
         if (!rows.length) return [];
-        const model = (typeof entry.model === "string" && entry.model.trim()) || latestPlannerModel(l.transcript);
+        const model = rosterModel(entry) ?? latestPlannerModel(l.transcript);
         return [{ kind: "notice" as const, severity: "info" as const, title: model ? `${name} (${model})` : name, ...(brief && { description: cut(brief, 400) }) }, ...rows];
       }));
       return results.flat();

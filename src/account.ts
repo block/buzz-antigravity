@@ -1,10 +1,26 @@
 import { AcpError, AgyError, acpErrorText, createAcp, isDiskFullError, isMcpInitFailure, isNoBrowserError, isSignInRequired, ProcessExited, SetupTimeoutError, verificationChallenge, type Acp, type Spawn } from "./acp";
-import { AGENT_PLATFORM, agyArgs, agyEnv, authIssue, DEFAULT_AUTH, GEMINI_API_KEY, helperProfileDir, normalizeAuth, parseProfile,
+import { AGENT_PLATFORM, GOOGLE_ACCOUNT, GOOGLE_ACCOUNT_MIN_VERSION, acpVersion, agyArgs, agyEnv, authIssue, compareSemver, DEFAULT_AUTH, GEMINI_API_KEY, helperProfileDir, normalizeAuth, parseProfile,
   profileSettings, resolveAcpAuthMethod, SIGN_IN_METHODS, sortModels, STORAGE_KEYS as keys, usesBrowser, withSignal } from "./config";
 import { copy } from "./copy";
 import type { AccountChange, AccountOperation, AccountSnapshot, Auth, Choice, Json, ModelChoice, Offered, Store } from "./host";
-import { classifyProcessExit, DataFolders, dataFolderPath, isDiskFullText, isLicenseDeniedText, ownedProbeFiles, profileRequest, providerFailureMessage, shouldReleaseFolder, upgradeDiskFull, withDataFolder, type HeldFolder, type LaunchPlan } from "./state";
+import { classifyProcessExit, DataFolders, dataFolderPath, isCrashLogKeyringNetworkError, isDiskFullText, isLicenseDeniedText, isPermissionDeniedError, isWrongArchError, ownedProbeFiles, profileRequest, providerFailureMessage, shouldReleaseFolder, upgradeDiskFull, withDataFolder, type DataFolder, type HeldFolder, type LaunchPlan } from "./state";
 export type { AccountChange, AccountOperation, AccountSnapshot } from "./host";
+
+export class AuthOfflineError extends AgyError { constructor() { super(copy.error.authOffline); } }
+export type SignOutConfirmResult = "signed-out" | "signed-in" | "offline" | "inconclusive";
+export async function upgradeAuthOffline(
+  setupFolder: ((input: string) => Promise<string | null>) | undefined,
+  folder: DataFolder | undefined,
+  err: unknown,
+  signal?: AbortSignal,
+  helper = false,
+) {
+  if (!setupFolder || !isSignInRequired(err) || signal?.aborted) return err;
+  const target = (helper ? "helper/" : "") + dataFolderPath(folder ?? { kind: "shared" });
+  const timeout = AbortSignal.timeout(2000);
+  const log = await withSignal(setupFolder(`crash-log\n${target}\n`).catch(() => null), signal ? AbortSignal.any([signal, timeout]) : timeout).catch(() => null);
+  return isCrashLogKeyringNetworkError(log) ? new AuthOfflineError() : err;
+}
 
 type AccountHost = {
   spawn: Spawn; setupFolder?(input: string): Promise<string | null>; profile?(settings: string): Promise<string | null>;
@@ -17,6 +33,9 @@ type Flow = {
   phase: FlowPhase; startGeneration: number; verificationAtStart: number; retiredLogout: boolean; hint?: string; timer?: ReturnType<typeof setTimeout>;
 };
 export const SESSION_CLOSE_TIMEOUT_MS = 10000;
+const MODELS_STALE_MS = 30 * 60_000;
+const SETUP_INACTIVITY_MS = 90_000, SETUP_MAX_MS = 10 * 60_000;
+const BG_REFRESH_BACKOFF_MS = 60_000, CONFIRM_PROBE_TIMEOUT_MS = 30_000;
 const SHELL_KEY_TTL_MS = 5 * 60_000;
 const empty: Offered = Object.freeze({ models: [] });
 const trim = (v: unknown) => typeof v === "string" ? v.trim() : "";
@@ -58,10 +77,25 @@ const choice = ({ id, label }: Choice) => ({ id, label });
 export function choices(rows: Json[] = []): Choice[] {
   return rows.flatMap(g => (g.options ?? [g]).flatMap((r: Json) => typeof r.value === "string" ? [{ id: r.value, label: r.name ?? r.value }] : []));
 }
-export async function setupCall(rpc: Acp, method: string, params: Json, signal?: AbortSignal, beforeWrite?: () => Error | undefined) {
-  const timeout = new AbortController(), timer = setTimeout(() => timeout.abort(new SetupTimeoutError()), 90000);
+export async function setupCall(
+  rpc: Acp,
+  method: string,
+  params: Json,
+  signal?: AbortSignal,
+  beforeWrite?: () => Error | undefined,
+  registerActivity?: (reset: () => void) => () => void,
+) {
+  const timeout = new AbortController();
+  let inactivity: ReturnType<typeof setTimeout> | undefined;
+  let maxTimer: ReturnType<typeof setTimeout> | undefined;
+  const armInactivity = () => {
+    clearTimeout(inactivity);
+    inactivity = setTimeout(() => timeout.abort(new SetupTimeoutError()), SETUP_INACTIVITY_MS);
+  };
+  armInactivity();
+  const unregister = registerActivity ? (maxTimer = setTimeout(() => timeout.abort(new SetupTimeoutError()), SETUP_MAX_MS), registerActivity(armInactivity)) : undefined;
   try { return await rpc.call(method, params, signal ? AbortSignal.any([timeout.signal, signal]) : timeout.signal, undefined, beforeWrite); }
-  finally { clearTimeout(timer); }
+  finally { clearTimeout(inactivity); clearTimeout(maxTimer); unregister?.(); }
 }
 
 const configs = (msg: Json): Json[] => Array.isArray(msg.configOptions) ? msg.configOptions : [];
@@ -73,6 +107,7 @@ const catalog = (models: readonly ModelChoice[], preferred: unknown): Offered =>
   return { models: sorted, defaultModel: sorted.find(m => m.id === preferred)?.id };
 };
 
+const ELIGIBILITY_RE = /Eligibility check failed:\s*([^\r\n]+)/i;
 const acpErrors: readonly [RegExp, "subscription" | "notApproved" | "enterpriseLocation" | "enterpriseLicense"][] = [
   [/SUBSCRIPTION_REQUIRED/, "subscription"],
   [/access_denied|denied access|cancelled/i, "notApproved"],
@@ -91,9 +126,12 @@ function failureFor(error: unknown, { kind, auth }: Pick<Flow, "kind" | "auth">)
   const fail = (message: string, url?: string, verification?: true) => ({ message, url, verification });
   if (kind === "sign-out") return fail(localError(error) && SIGN_OUT_PASSTHROUGH.has(error.message) ? error.message : signOutFailed);
   const exitFailure = error instanceof ProcessExited ? classifyProcessExit(error.code, error.stderr) : undefined;
+  const wrongArch = !exitFailure && isWrongArchError(error);
+  const permDenied = !exitFailure && !wrongArch && isPermissionDeniedError(error);
   const mcpInit = isMcpInitFailure(error);
   const acpText = error instanceof AcpError ? acpErrorText(error) : "";
-  const licenseDenied = !exitFailure && !mcpInit && !!acpText && isLicenseDeniedText(acpText);
+  const eligibility = acpText ? ELIGIBILITY_RE.exec(acpText)?.[1]?.trim() : undefined;
+  const licenseDenied = !exitFailure && !mcpInit && !eligibility && !!acpText && isLicenseDeniedText(acpText);
   const diskFull = !exitFailure && !mcpInit && !licenseDenied && (isDiskFullError(error) || !!acpText && isDiskFullText(acpText));
   const verification = !exitFailure && !diskFull ? verificationChallenge(error) : undefined;
   if (kind === "refresh") {
@@ -101,6 +139,9 @@ function failureFor(error: unknown, { kind, auth }: Pick<Flow, "kind" | "auth">)
     return fail(isSignInRequired(error) ? refreshSignIn
       : mcpInit ? copy.error.mcpServerInitFailed
       : exitFailure ? exitFailure.message
+      : wrongArch ? copy.error.wrongArchitecture
+      : permDenied ? copy.error.permissionDenied
+      : eligibility ? copy.error.eligibilityFailed(providerFailureMessage(eligibility))
       : licenseDenied ? failure.licenseDenied
       : diskFull ? copy.error.diskFull
       : localError(error) ? error.message : refreshFailed);
@@ -109,9 +150,12 @@ function failureFor(error: unknown, { kind, auth }: Pick<Flow, "kind" | "auth">)
   if (verification) return fail(failure.verification, verification.url, true);
   if (localError(error)) return fail(error.message);
   if (exitFailure) return fail(exitFailure.message);
+  if (wrongArch) return fail(copy.error.wrongArchitecture);
+  if (permDenied) return fail(copy.error.permissionDenied);
   if (error instanceof ProcessExited) return fail(failure.exited(error.code));
   if (error instanceof AcpError) {
     if (mcpInit) return fail(copy.error.mcpServerInitFailed);
+    if (eligibility) return fail(copy.error.eligibilityFailed(providerFailureMessage(eligibility)));
     if (licenseDenied) return fail(failure.licenseDenied);
     if (diskFull) return fail(copy.error.diskFull);
     const text = acpText;
@@ -156,7 +200,11 @@ function createAccount(host: AccountHost, store: Store, dataFolders = false) {
     return true;
   };
   type ShellKeyRead = { readonly promise: Promise<string | null>; readonly waiters: Set<symbol> };
+  type BgRefreshState = { kind: "idle"; nextRetryAt: number } | { kind: "running"; controller: AbortController; done: Promise<void> };
+  type ConfirmProbeState = { kind: "idle" } | { kind: "probing"; generation: number; controller: AbortController; waiters: number; promise: Promise<SignOutConfirmResult> };
   let flow: Flow | undefined, fsOp: Promise<void> = Promise.resolve(), keyRead: ShellKeyRead | undefined, disposed = false, changes = 0, change: AccountChange = "credentials";
+  let bgRefresh: BgRefreshState = { kind: "idle", nextRetryAt: 0 };
+  let confirmProbe: ConfirmProbeState = { kind: "idle" };
   let verificationSeq = 0, pendingVerification: { readonly seq: number; readonly url?: string } | undefined;
   let cachedShellKey: { value: string; expiresAt: number } | undefined, shellKeyEpoch = 0;
   let renewals = 0, handoffSeq = 0, ackedHandoffSeq = 0;
@@ -187,6 +235,13 @@ function createAccount(host: AccountHost, store: Store, dataFolders = false) {
     for (const [m, rows] of Object.entries(storedEfforts)) if (valid(rows) && rows.length) efforts.set(m, rows.map(choice));
   }
   const cached = scoped(keys.models);
+  let modelsRefreshedAt = typeof cached?.refreshedAt === "number" && Number.isFinite(cached.refreshedAt) ? cached.refreshedAt : 0;
+  let modelsVersion: string | undefined = typeof cached?.version === "string" && cached.version.trim() ? cached.version.trim() : undefined;
+  const saveModels = (auth: Auth, offered: Offered) => save(keys.models, {
+    auth, ...offered,
+    ...(modelsRefreshedAt > 0 && { refreshedAt: modelsRefreshedAt }),
+    ...(modelsVersion && { version: modelsVersion }),
+  });
   const initialOffered = valid(cached?.models) && cached.models.length
     ? catalog(cached.models.map((m: ModelChoice) => withEfforts(choice(m), valid(m.efforts) ? m.efforts : undefined)), cached.defaultModel) : empty;
   recordEfforts(initialOffered.models);
@@ -213,8 +268,18 @@ function createAccount(host: AccountHost, store: Store, dataFolders = false) {
     if (active.kind !== "sign-out" && changes === active.startGeneration) bump("credentials");
     if (forceCommit) commit(state.phase === "signed-in" ? { phase: "signed-out" } : {});
   };
-  const reset = () => { pendingVerification = undefined; verified = false; efforts.clear(); for (const k of [keys.signedIn, keys.models, keys.efforts]) save(k); };
+  const reset = () => { pendingVerification = undefined; verified = false; modelsRefreshedAt = 0; modelsVersion = undefined; efforts.clear(); for (const k of [keys.signedIn, keys.models, keys.efforts]) save(k); };
+  const stopBgRefresh = () => {
+    if (bgRefresh.kind === "running") bgRefresh.controller.abort();
+    bgRefresh = { kind: "idle", nextRetryAt: 0 };
+  };
+  const stopConfirmProbe = () => {
+    if (confirmProbe.kind === "probing") confirmProbe.controller.abort();
+    confirmProbe = { kind: "idle" };
+  };
   const stop = (retireLogout = true) => {
+    stopBgRefresh();
+    stopConfirmProbe();
     const prev = flow;
     flow = undefined;
     if (retireLogout && prev?.phase === "logging-out") retireAfterLogout(prev, false);
@@ -239,7 +304,10 @@ function createAccount(host: AccountHost, store: Store, dataFolders = false) {
   };
   const profile = (auth: Auth, plan?: LaunchPlan, helper = false, signal?: AbortSignal) => serialize(() => runProfile(auth, plan, helper), signal);
   const callShellKey = async () => {
-    try { return await host.shellKey!(); } catch { return null; }
+    try {
+      const raw = await host.shellKey!();
+      return typeof raw === "string" ? raw.trim() : raw;
+    } catch { return null; }
   };
   const readShellKey = async (signal: AbortSignal) => {
     signal.throwIfAborted();
@@ -352,6 +420,8 @@ function createAccount(host: AccountHost, store: Store, dataFolders = false) {
       host.initialized?.(hello.agentInfo?.version);
       return await use(client, hello);
     } catch (e) {
+      const offline = kind !== "sign-out" ? await upgradeAuthOffline(host.setupFolder?.bind(host), held?.folder ?? plan?.folder, e, signal, helper) : e;
+      if (offline !== e) throw offline;
       throw await upgradeDiskFull(host.setupFolder?.bind(host), held?.folder ?? plan?.folder, e, signal, helper);
     } finally {
       signal.removeEventListener("abort", abort);
@@ -387,7 +457,7 @@ function createAccount(host: AccountHost, store: Store, dataFolders = false) {
       throw err;
     }
   }
-  async function fetchModels(active: Flow) {
+  async function fetchModels(active: Flow, silent = false) {
     const cmd = host.setupFolder?.bind(host), folder = (await cmd?.("new\n").catch(() => null))?.replace(/\n$/, "");
     if (!cmd || !folder?.startsWith("/") || folder.includes("\n")) throw new AgyError(copy.error.setupFolderFailed);
     let sid: string | undefined, cleaned = false, delegated = false;
@@ -409,7 +479,7 @@ function createAccount(host: AccountHost, store: Store, dataFolders = false) {
         active.phase = "authenticated";
         hint(active);
         signal.throwIfAborted();
-        commit({ phase: "verifying" });
+        if (!silent) commit({ phase: "verifying" });
         const opened = await setupCall(client, "session/new", { cwd: folder, mcpServers: [] }, signal);
         sid = typeof opened.sessionId === "string" ? opened.sessionId : undefined;
         try {
@@ -421,7 +491,9 @@ function createAccount(host: AccountHost, store: Store, dataFolders = false) {
             const next = configs(await setupCall(client, "session/set_config_option", { sessionId: sid, configId: model.id, value: o.id }, signal));
             if (modelConfig(next)?.currentValue === o.id) map.set(o.id, effortConfig(next));
           }
-          return catalog(list.map(o => withEfforts(o, map.get(o.id))), preferred);
+          const rawVer = hello.agentInfo?.version;
+          const version = acpVersion(rawVer) ?? (typeof rawVer === "string" && rawVer.trim() ? rawVer.trim() : undefined);
+          return { offered: catalog(list.map(o => withEfforts(o, map.get(o.id))), preferred), version };
         } finally {
           if (sid && hello.agentCapabilities?.sessionCapabilities?.close) {
             await client.call("session/close", { sessionId: sid }, AbortSignal.timeout(SESSION_CLOSE_TIMEOUT_MS)).catch(() => undefined);
@@ -439,8 +511,10 @@ function createAccount(host: AccountHost, store: Store, dataFolders = false) {
       commit({ phase: "signing-out", error: undefined });
       if (prior.length) await withSignal(Promise.all(prior), signal);
       return serialize(() => rpc(active, async (client, hello) => {
-        const resolved = resolveAcpAuthMethod(auth.method, hello);
-        if (!resolved.ok) throw new AgyError(resolved.error);
+        if (auth.method === GOOGLE_ACCOUNT) {
+          const ver = acpVersion(hello.agentInfo?.version);
+          if (!ver || compareSemver(ver, GOOGLE_ACCOUNT_MIN_VERSION) < 0) throw new AgyError(copy.error.googleAuthOutdated);
+        }
         if (!hello.agentCapabilities?.auth?.logout) throw new AgyError(copy.signIn.logoutUnsupported);
         await performLogout(active, client);
         reset();
@@ -450,17 +524,19 @@ function createAccount(host: AccountHost, store: Store, dataFolders = false) {
     }
     commit({ phase: usesBrowser(auth.method) ? "browser" : "verifying", error: undefined });
     try {
-      const offered = await fetchModels(active);
+      const { offered, version } = await fetchModels(active);
       signal.throwIfAborted();
       const wasVerified = verified;
       if (kind === "sign-in") { bump("credentials"); pendingVerification = undefined; }
       else if (pendingVerification && pendingVerification.seq <= active.verificationAtStart) pendingVerification = undefined;
       verified = true;
+      modelsRefreshedAt = Date.now();
+      if (version) modelsVersion = version;
       if (kind === "sign-in" || !wasVerified) renewals++;
       save(keys.signedIn, auth);
       recordEfforts(offered.models);
       persistEfforts(auth);
-      save(keys.models, { auth, ...offered });
+      saveModels(auth, offered);
       if (flow === active) { active.hint = undefined; flow = undefined; }
       commit({ phase: "signed-in", offered });
       if (kind === "sign-in" || !wasVerified) {
@@ -475,6 +551,109 @@ function createAccount(host: AccountHost, store: Store, dataFolders = false) {
         else save(keys.signedIn);
       }
       throw e;
+    }
+  }
+  function refreshIfStale(agyVersion?: string) {
+    if (disposed || !verified || state.phase !== "signed-in" || flow || bgRefresh.kind === "running") return;
+    const ver = typeof agyVersion === "string" ? (acpVersion(agyVersion) ?? agyVersion.trim()) || undefined : undefined;
+    const now = Date.now();
+    const versionChanged = !!ver && ver !== modelsVersion;
+    const stale = !modelsRefreshedAt || now - modelsRefreshedAt >= MODELS_STALE_MS || versionChanged;
+    if (!stale || !versionChanged && now < bgRefresh.nextRetryAt) return;
+    const controller = new AbortController(), deadline = new AbortController();
+    const auth = state.auth, startGen = changes;
+    const bgFlow: Flow = { kind: "refresh", auth, stop: controller, signal: AbortSignal.any([controller.signal, deadline.signal]), phase: "starting", startGeneration: startGen, verificationAtStart: verificationSeq, retiredLogout: false };
+    const timer = setTimeout(() => deadline.abort(new AgyError(copy.signIn.timeout.refresh)), 90000);
+    let failedBg = false;
+    const finishBgRefresh = () => {
+      clearTimeout(timer);
+      if (bgRefresh.kind === "running" && bgRefresh.controller === controller) {
+        bgRefresh = { kind: "idle", nextRetryAt: failedBg ? Date.now() + BG_REFRESH_BACKOFF_MS : 0 };
+      }
+    };
+    const done = (async () => {
+      try {
+        const { offered, version } = await fetchModels(bgFlow, true);
+        if (disposed || bgFlow.signal.aborted || !verified || state.phase !== "signed-in" || !same(auth, state.auth) || changes !== startGen) return;
+        modelsRefreshedAt = Date.now();
+        if (version ?? ver) modelsVersion = version ?? ver;
+        recordEfforts(offered.models);
+        persistEfforts(auth);
+        saveModels(auth, offered);
+        if (!sameOffered(offered, state.offered)) commit({ offered });
+      } catch {
+        failedBg = true;
+      } finally {
+        finishBgRefresh();
+      }
+    })();
+    bgRefresh = { kind: "running", controller, done };
+    inFlight.add(done);
+    void done.finally(() => inFlight.delete(done));
+  }
+  async function confirmSignedOut(gen: number, signal?: AbortSignal): Promise<SignOutConfirmResult> {
+    if (disposed || !verified || gen !== changes || flow?.kind === "sign-in" || flow?.kind === "sign-out" || signal?.aborted) return "inconclusive";
+    let entry: Extract<ConfirmProbeState, { kind: "probing" }>;
+    if (confirmProbe.kind === "probing" && confirmProbe.generation === gen) {
+      entry = confirmProbe;
+      entry.waiters++;
+    } else {
+      stopConfirmProbe();
+      const controller = new AbortController(), deadline = new AbortController();
+      const probeSignal = AbortSignal.any([controller.signal, deadline.signal]);
+      const auth = state.auth;
+      const timer = setTimeout(() => deadline.abort(new SetupTimeoutError()), CONFIRM_PROBE_TIMEOUT_MS);
+      const promise = (async (): Promise<SignOutConfirmResult> => {
+        const client = createAcp(() => {}, () => {});
+        const plan = folders?.account("refresh", auth.method);
+        const path = folderKey(plan, true);
+        const held = plan ? { folder: plan.folder, bound: new Set(plan.bound) } : undefined;
+        const onAbort = () => { void client.close().catch(() => console.warn("Antigravity could not close sign-out confirmation connection.")); };
+        probeSignal.addEventListener("abort", onAbort, { once: true });
+        try {
+          const cfg = await launch(auth, probeSignal, { plan, helper: true });
+          const hello = await withSignal(client.start(host.spawn, "~", cfg), probeSignal);
+          host.initialized?.(hello.agentInfo?.version);
+          const resolved = resolveAcpAuthMethod(auth.method, hello);
+          if (!resolved.ok) return "inconclusive";
+          await setupCall(client, "authenticate", { methodId: resolved.methodId }, probeSignal);
+          return "signed-in";
+        } catch (e) {
+          if (probeSignal.aborted || disposed || gen !== changes) return "inconclusive";
+          const offline = await upgradeAuthOffline(host.setupFolder?.bind(host), held?.folder ?? plan?.folder, e, probeSignal, true);
+          if (offline instanceof AuthOfflineError) return "offline";
+          return isSignInRequired(e) ? "signed-out" : "inconclusive";
+        } finally {
+          clearTimeout(timer);
+          probeSignal.removeEventListener("abort", onAbort);
+          await client.close().catch(() => undefined);
+          if (!client.childExited && client.pendingExit) {
+            reserveExit(path, client, () => { if (held) void release(held); }, shouldReleaseFolder(held));
+          } else if (held) {
+            await release(held);
+          }
+          if (confirmProbe.kind === "probing" && confirmProbe.controller === controller) confirmProbe = { kind: "idle" };
+        }
+      })();
+      entry = { kind: "probing", generation: gen, controller, waiters: 1, promise };
+      confirmProbe = entry;
+      const settled = promise.then(() => undefined, () => undefined);
+      inFlight.add(settled);
+      void settled.finally(() => inFlight.delete(settled));
+    }
+    let dropped = false;
+    const drop = () => {
+      if (dropped) return;
+      dropped = true;
+      entry.waiters = Math.max(0, entry.waiters - 1);
+      if (entry.waiters === 0) entry.controller.abort();
+    };
+    signal?.addEventListener("abort", drop, { once: true });
+    try {
+      return signal ? await withSignal(entry.promise, signal).catch(() => "inconclusive" as const) : await entry.promise;
+    } finally {
+      signal?.removeEventListener("abort", drop);
+      drop();
     }
   }
   async function begin(kind: FlowKind): Promise<string | undefined> {
@@ -575,10 +754,13 @@ function createAccount(host: AccountHost, store: Store, dataFolders = false) {
     },
     invalidate: (gen: number) => {
       if (gen !== changes || !verified) return false;
+      stopBgRefresh(); stopConfirmProbe();
       clearShellKeyCache(); pendingVerification = undefined; verified = false; save(keys.signedIn); bump("lost");
       commit(state.phase === "signed-in" ? { phase: "signed-out", error: undefined } : {});
       return true;
     },
+    confirmSignedOut,
+    refreshIfStale,
     noteVerification: (gen: number, url?: string) => {
       if (disposed || gen !== changes || !verified) return;
       const next = url ? { url } : {};
@@ -597,17 +779,20 @@ function createAccount(host: AccountHost, store: Store, dataFolders = false) {
       if (!list.length) return;
       const found = effortConfig(options), cur = model?.currentValue, prev = state.offered;
       let updated = false;
-      if (typeof cur === "string") {
-        if (found.length && !sameChoices(found, efforts.get(cur))) { efforts.set(cur, found); updated = true; }
-        else if (!found.length && list.some(o => o.id === cur)) updated = efforts.delete(cur);
+      if (typeof cur === "string" && found.length && !sameChoices(found, efforts.get(cur))) {
+        efforts.set(cur, found);
+        updated = true;
       }
-      const merged = new Map<string, ModelChoice>();
-      for (const p of prev.models) merged.set(p.id, withEfforts(choice(p), p.efforts ?? efforts.get(p.id)));
-      for (const o of list) merged.set(o.id, withEfforts(o, o.id === cur ? found : merged.get(o.id)?.efforts ?? efforts.get(o.id)));
-      const offered = catalog([...merged.values()], fallback ?? prev.defaultModel);
+      const prevById = new Map<string, ModelChoice>();
+      for (const p of prev.models) prevById.set(p.id, p);
+      const nextModels = list.map(o => {
+        const preserved = prevById.get(o.id)?.efforts ?? efforts.get(o.id);
+        return withEfforts(o, o.id === cur && found.length ? found : preserved);
+      });
+      const offered = catalog(nextModels, fallback ?? prev.defaultModel);
       const changed = !sameOffered(offered, prev);
       if (updated || changed) persistEfforts(auth);
-      if (changed) { save(keys.models, { auth, ...offered }); commit({ offered }); }
+      if (changed) { saveModels(auth, offered); commit({ offered }); }
     },
     launch, bind, release, reserveExit, hasUnconfirmedExit,
     probeLaunch: async (signal: AbortSignal) => {

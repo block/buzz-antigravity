@@ -80,12 +80,16 @@ export default async function ({ page, demo }) {
   const activity = agent.locator('[data-agy-activity="transcript"]:visible').first();
   await btn(activity, "Refresh transcript").waitFor();
 
-  for (const label of ["lantern-verify --staging", "Subagent: Checklist verifier"]) {
+  const closedClusters = activity.locator('details[data-type="cluster"]:not([open]) > summary');
+  while (await closedClusters.count() > 0) await demo.click(closedClusters.first());
+  for (const label of [/(?:lantern-verify --staging|release-notes\.md)/, "Subagent: Checklist verifier"]) {
     const sum = activity.locator('[data-type="tool"] summary').filter({ hasText: label }).first();
     await sum.waitFor(); await demo.click(sum);
   }
-  await activity.getByText("Check preview health").first().waitFor({ state: "visible" });
-  const receiptSum = activity.locator("summary").filter({ hasText: "Lantern check receipt" }).first();
+  for (const label of ["Check preview health", copy.activity.compaction, copy.activity.systemMessage]) {
+    await activity.getByText(label).first().waitFor({ state: "visible" });
+  }
+  const receiptSum = activity.locator("summary").filter({ hasText: /(?:Lantern check receipt|staging-receipt\.txt)/ }).first();
   await receiptSum.waitFor(); await demo.click(receiptSum);
   const receipt = activity.locator("details[open] pre").filter({ hasText: "LANTERN-READY-042" });
   await receipt.scrollIntoViewIfNeeded();

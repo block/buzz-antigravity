@@ -1,9 +1,9 @@
 import type { Delivery, HarnessConversation, HarnessKit, McpHandler, StandaloneTurn, TurnFolderErrorCode, TurnResult } from "@buzz/author";
 import { AccountVerificationRequired, AcpError, AgyError, ModelUnavailableError, ProcessExited, SetupTimeoutError, SignInRequired, acpErrorText, authFailure, createAcp, isCrashLogCandidate, isDiskFullError, isMcpInitFailure, isMissingSessionError,
-  isPromptBlockedError, isSignInRequired, signInDetail, verificationChallenge, type Acp, type Spawn } from "./acp";
-import { Account, SESSION_CLOSE_TIMEOUT_MS, choices, setupCall, turnAdmission } from "./account";
-import { parsePromptSections, type Activity, type ActivityEvent } from "./activity";
-import { AGENT_PLATFORM, DEFAULT_MODEL_ID, STORAGE_KEYS, config as settings, configuredModel, isRouteModel, isWorkspaceValid, outdatedAcpVersion, resolveAcpAuthMethod, slots, supportsPostPromptStream, usesBrowser, usesSavedModel, withSignal,
+  isNoBrowserError, isPromptBlockedError, isSignInRequired, signInDetail, verificationChallenge, type Acp, type Spawn } from "./acp";
+import { Account, AuthOfflineError, SESSION_CLOSE_TIMEOUT_MS, choices, setupCall, turnAdmission, upgradeAuthOffline } from "./account";
+import { createLeakScanner, parsePromptSections, stepLeakScanner, type Activity, type ActivityEvent, type LeakScannerState } from "./activity";
+import { AGENT_PLATFORM, DEFAULT_MODEL_ID, STORAGE_KEYS, config as settings, configuredModel, isRouteModel, isWorkspaceValid, needsAdcAgeRecycle, outdatedAcpVersion, resolveAcpAuthMethod, slots, supportsPostPromptStream, usesBrowser, usesSavedModel, withSignal,
   type Config, type Runtime as RuntimeContract, type SessionPlace } from "./config";
 import { copy } from "./copy";
 import { AttachmentError, combineUsage, flushUsage, hasUsage, promptContent, readRecord, recordUsage, records, trimUsage, usdCost } from "./delivery-data";
@@ -15,16 +15,16 @@ import { EMPTY_HOOK_EFFECTS, HOOK_BRIDGE_UNAVAILABLE_PRE, HOOK_DISPATCH_FAILED_P
 import type { AgentIdentity, Auth, Json, ServeMcp, SessionUsage, Store } from "./host";
 import { BUZZ_TOOL_PREFIX_LINE, DEFERRED_TOOLS_LINE, NO_REPLY, isMessageTool, lostReply,
   noteCall, noteFrame, proxyBuzzTools, unwrapToolCall, type ReplyFacts } from "./mcp";
-import { advertisedCommands, defuseQuotedSlashCommands, defuseSlashCommands, isSlashCommand, logoutCommand, type FolderHost } from "./prompt";
+import { advertisedCommands, defuseQuotedSlashCommands, defuseSlashCommands, isDirectOwnerEvent, isSlashCommand, logoutCommand, type FolderHost } from "./prompt";
 export { logoutCommand } from "./prompt";
 import { SessionFilesReader } from "./session-files";
-import { classifyErrorText, classifyProcessExit, dataFolderPath, decode, hasUserBuzzMcp, isCorroboratedLostConnection, isSilentEmptyTurn, lines, logStepAfter, logTurnStart, mayClear, mcpServerNames,
+import { ACP_QUOTA_EXCEEDED, AUTH_GRANT_RE, classifyAcpRpcError, classifyErrorText, classifyProcessExit, dataFolderPath, decode, hasHttpStatus, hasTranscriptCompletedPlannerResponse, hasUserBuzzMcp, isConnectionLostMessage, isCorroboratedLostConnection, isPermissionDeniedError, isSilentEmptyTurn, isWrongArchError, lines, logStepAfter, logTurnStart, mayClear, mcpServerNames,
   mcpWaitMode, mergePendingReplyBaseline, parseSessionLog, providerFailureMessage, safeAuthReason, shouldReleaseFolder, transcriptPlannerFinalState, turnFailure, upgradeDiskFull,
-  type HeldFolder, type LaunchPlan, type PendingReplyBaseline, type SessionLog } from "./state";
+  type HeldFolder, type LaunchPlan, type PendingReplyBaseline, type SessionLog, type TurnFailure } from "./state";
 import { cut, multiplexedChildSessionId, stepFromUpdate, stepSignature, updateStepsPlans, type ToolSnapshot } from "./tools";
 import { ADC_MAX_PROCESS_AGE_MS, HOLD_PROBE_TIMEOUT_MS, PARK_REQUEST_MS, PARK_WAKE_LIMIT, PROMPT_SILENCE_MS, SILENCE_OUTCOME_TIMEOUT_MS,
-  WarmController, canReuseWarm, createTurnMachine, emptyCarryover, hasCarryoverRetiringWork, hasParkedWork, hasRetiringWork, initialResumeState, instructionDigest, isProcessInUse, isQuietSlot, isRoomError,
-  isSilentCompaction, releasedCommands, resumeStep, selectRoom, sendInstructions, sessionCloseStep, settingOutcome, systemPromptPlacement,
+  WarmController, canReuseWarm, createTurnMachine, emptyCarryover, hasCarryoverRetiringWork, hasParkedWork, hasReleasedRunningCommand, hasRetiringWork, initialResumeState, instructionDigest, isProcessInUse, isQuietSlot, isRoomError,
+  isSilentCompaction, releasedCommands, resumeStep, scheduleSleepAware, selectRoom, sendInstructions, sessionCloseStep, settingOutcome, systemPromptPlacement,
   type ProcessPhase, type ResumeState, type TurnCarryover, type TurnEnd, type WarmCloseReason, type WarmConversationMeta } from "./turn";
 
 export type GuardedWake = (member: string, wake: { channel: string; root?: string; topLevel?: true; text: string },
@@ -48,12 +48,14 @@ type Saved = {
   wholeUnderThreadScope?: boolean; answeredModel?: string; lastInstructionsDigest?: string; lastUsdCost?: number;
 };
 type Metrics = { context?: number; cost?: number; compactions?: number };
-type PendingHookSession = {
+type AssistantTextState = {
+  lastAssistantText: string; resetAssistantText: boolean; lastAssistantTextCapped: boolean; assistantLeak: LeakScannerState;
+};
+type PendingHookSession = AssistantTextState & {
   id: string; member: string; cwd: string;
   hookEffects: Map<string, PendingHookEffects>; notices: string[];
-  lastAssistantText: string; resetAssistantText: boolean; lastAssistantTextCapped: boolean;
 };
-type RunResult = TurnResult & { readonly stopped?: true; readonly signedOut?: true; readonly errorCode?: TurnFolderErrorCode };
+type RunResult = TurnResult & { readonly stopped?: true; readonly signedOut?: true; readonly connectionLost?: true; readonly errorCode?: TurnFolderErrorCode };
 type Proc = {
   member: string; lane?: string; ephemeral?: boolean; agent: AgentIdentity; auth: Auth; authMethod?: string; generation: number; identity: string; rpc: Acp; phase: ProcessPhase;
   ready: Promise<Json>; authenticating?: Promise<void>; version?: string; profile?: string; folder?: HeldFolder;
@@ -61,6 +63,7 @@ type Proc = {
   hookSecret?: string; hookUrl?: string;
   active: number; startedAt: number; sessions: Map<string, Session>; pendingSessions: Map<string, PendingHookSession>;
   openHooks: Map<string, number>; updating: Map<string, string[]>; openingMetrics: Map<string, Metrics>;
+  resumingReset: Map<string, () => void>;
 };
 type WirePrompt = { detachedTools?: ReadonlySet<string> };
 type Session = {
@@ -68,30 +71,31 @@ type Session = {
   server?: Awaited<ReturnType<AgyHost["serve"]>>; serverClosed?: boolean; close?: Promise<void>; ctrl: WarmController;
   meta: WarmConversationMeta; options: Json[]; lastLearnedOptions?: Json[]; lastLearnedFallback?: string; defaults: Record<string, string>; place?: HarnessConversation; agent?: Delivery["agent"];
   wakeRoot?: string; commands?: string[]; context?: number; cost?: number; compactions: number; coveredCompactions: number;
+  modelBound?: boolean; turnPromptSentAt?: number; compacting?: boolean;
   answeredModel?: string; digest?: string; baseline?: PendingReplyBaseline; baselineTask?: Promise<void>; baselineAbort?: AbortController; log?: SessionLog;
   mcpReady?: { task: Promise<boolean>; abort: AbortController };
   frame?: (frame: Json, replay: boolean) => void; progress?: (sid: string, frame?: Json, closed?: boolean) => void;
   handler?: McpHandler; tools?: (message: unknown, held?: boolean) => Promise<unknown>;
   disconnect?: () => void; named?: Delivery["named"];
   hookEffects: Map<string, PendingHookEffects>; pendingHookNotices: string[];
-  lastAssistantText: string; resetAssistantText: boolean; lastAssistantTextCapped: boolean; hookNotice?: (reason: string, root: boolean) => void;
+  lastAssistantText: string; resetAssistantText: boolean; lastAssistantTextCapped: boolean; assistantLeak: LeakScannerState; hookNotice?: (reason: string, root: boolean) => void;
   hookActivity?: (closed: boolean) => void; hookContinued?: () => Promise<void>;
-  heldCalls: Map<string | number, { result: Promise<unknown>; release(active: boolean): void }>;
-  heldPermissions: Set<(active: boolean) => void>; readonly hasOutlivingSteer: boolean; outlivingSteers: number;
+  heldCalls: Map<string | number, { result: Promise<unknown>; release(active: boolean, cancelled?: boolean): void }>;
+  heldPermissions: Set<(active: boolean, cancelled?: boolean) => void>; readonly hasOutlivingSteer: boolean; outlivingSteers: number;
   wirePrompts: Set<WirePrompt>; readonly openWirePrompts: number; hasLiveWirePrompt(at?: number, carry?: TurnCarryover): boolean; openHooks: number;
 };
 type Run = {
   member: string; key: string; execKey?: string; started: number; readonly renewalAtStart: number; verificationAtStart: number; stop: AbortController; result: Promise<RunResult>;
   compact?: boolean; whole?: boolean; folderFallback?: boolean; ephemeral?: boolean; prompted?: boolean;
   place?: HarnessConversation; owner?: Delivery; wakeRoot?: string; reply: ReplyFacts;
-  generation?: number; terminalize?: boolean; hookTerminated?: boolean;
+  generation?: number; terminalize?: boolean; keepCommands?: boolean; hookTerminated?: boolean;
   steer?(delivery: Delivery, place: HarnessConversation): { result: Promise<RunResult>; stop(): Promise<void> } | undefined;
 };
 type ToolLog = (event: ActivityEvent) => void;
 type Lane = { previous?: Promise<unknown>; release(): void };
 type SteerRes = { member: string; key: string; at: number; cancel(): void; flush?: () => void };
 type PromptHooks = {
-  delivery?: Delivery; human?: boolean; continuation?: number; hasBefore?: boolean; before?: SessionLog;
+  delivery?: Delivery; human?: boolean; continuation?: number; followUp?: boolean; hasBefore?: boolean; before?: SessionLog;
   canWrite?(): boolean; written?(abort: () => void, seq: number): void; blocked?(err?: unknown): void; settled?(res: Json | undefined, err?: unknown, cur?: boolean): void;
 };
 type PreServe = {
@@ -117,14 +121,21 @@ const turnFolderErrorCode = (err: unknown): TurnFolderErrorCode | undefined => {
   const code = err && typeof err === "object" && "code" in err ? (err as { code?: unknown }).code : undefined;
   return typeof code === "string" && Object.hasOwn(TURN_FOLDER_MESSAGES, code) ? code as TurnFolderErrorCode : undefined;
 };
-const failed = (error: string, signedOut = false, errorCode?: TurnFolderErrorCode): RunResult =>
-  ({ ok: false, error, ...(signedOut && { signedOut: true }), ...(errorCode && { errorCode }) });
+const failed = (error: string, signedOut = false, errorCode?: TurnFolderErrorCode, connectionLost?: boolean): RunResult => {
+  const lostConn = !signedOut && !errorCode && (connectionLost ?? isConnectionLostMessage(error));
+  return { ok: false, error, ...(signedOut && { signedOut: true }), ...(lostConn && { connectionLost: true }), ...(errorCode && { errorCode }) };
+};
 const signedOutRenewal = new WeakMap<RunResult, number>();
-const failedOut = (error: string, signedOut: boolean, renewalAtStart: number, errorCode?: TurnFolderErrorCode): RunResult => {
-  const res = failed(error, signedOut, errorCode);
+const failedOut = (error: string, signedOut: boolean, renewalAtStart: number, errorCode?: TurnFolderErrorCode, connectionLost?: boolean): RunResult => {
+  const res = failed(error, signedOut, errorCode, connectionLost);
   if (signedOut) signedOutRenewal.set(res, renewalAtStart);
   return res;
 };
+const isReusableFailure = (f?: TurnFailure) =>
+  !!f && (f.keepProcess === true || !f.broken && !f.retry && !f.signInRequired && !f.connectionLost &&
+    f.message !== copy.error.emptyTurn && f.message !== copy.error.connectionLost &&
+    f.message !== copy.error.diskFull && f.message !== copy.error.wrongArchitecture &&
+    f.message !== copy.error.permissionDenied && f.message !== copy.error.silent);
 const laneKey = (m: string, k: string) => JSON.stringify([m, k]);
 const sessionKey = (m: string, k: string) => STORAGE_KEYS.memberPrefix(m, "session") + k;
 const procId = (a: Auth, c: Config) => JSON.stringify([a.method, a.project, a.location, c.workspace]);
@@ -224,6 +235,12 @@ class AccountChanged extends AgyError { constructor(readonly lost: boolean) { su
 class AccountChanging extends AgyError { constructor() { super(copy.error.signInChanging); } }
 class PromptSkipped extends Error { constructor(readonly withdrawn: boolean) { super("ACP prompt was skipped before writing"); } }
 class FallbackTurnError extends AgyError { constructor(readonly code: TurnFolderErrorCode) { super(TURN_FOLDER_MESSAGES[code]); } }
+class TurnProviderError extends AgyError { constructor(message: string, readonly connectionLost: boolean) { super(message); } }
+class UnconfirmedSignInRequired extends Error { constructor(readonly causeError: unknown, readonly fallbackError?: unknown) { super(); } }
+const isAmbiguousSignInError = (err: unknown) =>
+  err instanceof UnconfirmedSignInRequired
+  || isNoBrowserError(err)
+  || err instanceof AcpError && err.method !== "logout" && !verificationChallenge(err) && err.code === -32000 && !AUTH_GRANT_RE.test(acpErrorText(err));
 
 function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: Store, activity?: Activity["record"], signInLink = "") {
   const members = new Map<string, Config>(), processes = new Set<Proc>(), warm = new Map<string, Session>();
@@ -317,20 +334,57 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
     if (data.sessionUpdate === "session_info_update") { setTitle(s, data.title); return true; }
     return false;
   };
-  const clearAssistantText = (s: { lastAssistantText: string; resetAssistantText: boolean; lastAssistantTextCapped: boolean }) => {
-    s.lastAssistantText = ""; s.resetAssistantText = false; s.lastAssistantTextCapped = false;
+  const clearAssistantText = (s: AssistantTextState) => {
+    s.lastAssistantText = ""; s.resetAssistantText = false; s.lastAssistantTextCapped = false; s.assistantLeak = createLeakScanner();
   };
-  const trackAssistantText = (s: { lastAssistantText: string; resetAssistantText: boolean; lastAssistantTextCapped: boolean }, data: Json) => {
-    const kind = data.sessionUpdate;
-    if ((kind === "agent_message" || kind === "agent_message_chunk") && typeof data.content?.text === "string" && data.content.text) {
-      if ((!s.lastAssistantText || s.resetAssistantText) && !data.content.text.trim()) return;
-      if (s.resetAssistantText) clearAssistantText(s);
+  const appendAssistantChunk = (s: AssistantTextState, chunk: string, stripLeadingNl: boolean) => {
+    if (!chunk) return false;
+    const open = Boolean(s.lastAssistantText && !s.resetAssistantText);
+    if (open) {
       if (!s.lastAssistantTextCapped) {
-        const combined = s.lastAssistantText + data.content.text;
+        const combined = s.lastAssistantText + chunk;
         s.lastAssistantText = cut(combined, 16_384);
         if (combined.length >= 16_384) s.lastAssistantTextCapped = true;
       }
+      return true;
+    }
+    const normalized = stripLeadingNl ? chunk.replace(/^(?:\r?\n)+/, "") : chunk;
+    if (!normalized.trim()) return false;
+    s.lastAssistantText = cut(normalized, 16_384);
+    s.resetAssistantText = false;
+    s.lastAssistantTextCapped = normalized.length >= 16_384;
+    return true;
+  };
+  const flushAssistantText = (s: AssistantTextState) => {
+    const leak = s.assistantLeak;
+    if (leak.mode === "text" && leak.held && !(leak.heldBlank && !(s.lastAssistantText && !s.resetAssistantText))) {
+      appendAssistantChunk(s, leak.held, leak.afterLeak);
+    }
+    s.assistantLeak = createLeakScanner();
+  };
+  const readAssistantText = (s: AssistantTextState) => {
+    const leak = s.assistantLeak;
+    if (leak.mode !== "text" || !leak.held) return s.lastAssistantText;
+    const open = Boolean(s.lastAssistantText && !s.resetAssistantText);
+    if (open) return s.lastAssistantTextCapped ? s.lastAssistantText : cut(s.lastAssistantText + leak.held, 16_384);
+    if (leak.heldBlank) return s.lastAssistantText;
+    const normalized = leak.afterLeak ? leak.held.replace(/^(?:\r?\n)+/, "") : leak.held;
+    return normalized.trim() ? cut(normalized, 16_384) : s.lastAssistantText;
+  };
+  const trackAssistantText = (s: AssistantTextState, data: Json) => {
+    const kind = data.sessionUpdate;
+    if ((kind === "agent_message" || kind === "agent_message_chunk") && typeof data.content?.text === "string" && data.content.text) {
+      s.assistantLeak = stepLeakScanner(
+        s.assistantLeak,
+        data.content.text,
+        0,
+        () => Boolean(s.lastAssistantText && !s.resetAssistantText),
+        (text, stripLeadingNl) => appendAssistantChunk(s, text, stripLeadingNl),
+        undefined,
+        0,
+      ).state;
     } else if (kind === "tool_call") {
+      flushAssistantText(s);
       s.resetAssistantText = true;
     }
   };
@@ -368,8 +422,8 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
       if (!disposed) warning("cancel")(err);
     });
   };
-  const finishRec = (rec: ToolLog, outcome: "done" | "stopped" | "failed", error?: string, term?: boolean) =>
-    rec({ type: "finish", outcome, ...(error && { error }), ...(term && { terminalizeSubagents: true }) });
+  const finishRec = (rec: ToolLog, outcome: "done" | "stopped" | "failed", error?: string, term?: boolean, keepCommands?: boolean) =>
+    rec({ type: "finish", outcome, ...(error && { error }), ...(term && { terminalizeSubagents: true }), ...(keepCommands && { keepCommands: true }) });
   const closeUnhealthy = (s: Session) => closeSlot(s, "unhealthy");
 
   function closeIdle(p: Proc) {
@@ -406,11 +460,22 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
     });
     return s.close;
   }
-  function parkWait<T>(s: Session, setup: (done: (active: boolean) => void) => () => void, settle: (active: boolean) => T | Promise<T>) {
+  function parkWait<T>(s: Session, setup: (done: (active: boolean, cancelled?: boolean) => void) => () => void, settle: (active: boolean) => T | Promise<T>, signal?: AbortSignal) {
+    if (signal?.aborted) return Promise.resolve(settle(false));
     return new Promise<T>(resolve => {
       let settled = false, cleanup: (() => void) | undefined;
-      const done = (active: boolean) => { if (settled) return; settled = true; clearTimeout(timer); cleanup?.(); resolve(settle(active)); };
+      const done = (active: boolean, cancelled = false) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        cleanup?.();
+        if (cancelled) s.ctrl.onHeldCancelled(now(), crypto.randomUUID(), s.heldPermissions.size > 0 || s.heldCalls.size > 0);
+        resolve(settle(active));
+      };
+      const onAbort = () => done(false, true);
       const timer = setTimeout(() => done(false), PARK_REQUEST_MS);
+      signal?.addEventListener("abort", onAbort, { once: true });
       cleanup = setup(done);
       invalidateBaseline(s);
       s.ctrl.onHeldRequest(now());
@@ -419,7 +484,7 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
   function held(s: Session, message: unknown, id: string | number) {
     const prev = s.heldCalls.get(id);
     if (prev) return prev.result;
-    let entry!: { result: Promise<unknown>; release(active: boolean): void };
+    let entry!: { result: Promise<unknown>; release(active: boolean, cancelled?: boolean): void };
     const result = parkWait<unknown>(s, done => {
       entry = { release: done, result: Promise.resolve() };
       s.heldCalls.set(id, entry);
@@ -428,12 +493,12 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
     entry.result = result;
     return result;
   }
-  function holdPermission(s: Session) {
+  function holdPermission(s: Session, signal?: AbortSignal) {
     if (!(s.ctrl.parked || s.ctrl.phase === "acquiring") || !s.ctrl.parking?.supportsWake) return Promise.resolve(false);
     return parkWait(s, done => {
       s.heldPermissions.add(done);
       return () => { s.heldPermissions.delete(done); };
-    }, active => active);
+    }, active => active, signal);
   }
   function captureBaseline(s: Session, includeUser: boolean) {
     if (!host.sessionFiles || disposed) return;
@@ -452,9 +517,9 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
   }
   function park(s: Session, carry: TurnCarryover, wakes: number) {
     saveCost(s); s.tools = s.handler = s.disconnect = s.progress = undefined;
-    s.resetAssistantText = true;
+    flushAssistantText(s); s.resetAssistantText = true;
     const supportsWake = !!host.wake && supportsPostPromptStream(s.proc.version);
-    s.proc.rpc.holdPermissions(s.id, supportsWake ? () => holdPermission(s) : undefined);
+    s.proc.rpc.holdPermissions(s.id, supportsWake ? signal => holdPermission(s, signal) : undefined);
     s.frame = frame => { if (!handleMetaFrame(s, frame)) parkFrame(s, frame); };
     touchWarm(s);
     s.ctrl.park(now(), crypto.randomUUID(), carry, wakes, supportsWake);
@@ -498,29 +563,59 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
     const errorCode = turnFolderErrorCode(err);
     const verification = !errorCode ? verificationChallenge(err) : undefined;
     if (verification && generation !== undefined) account.noteVerification(generation, verification.url);
-    const signIn = !errorCode && !verification && isSignInRequired(err), cleared = signIn && generation !== undefined ? account.invalidate(generation) : undefined;
+    const authOffline = !errorCode && !verification && err instanceof AuthOfflineError;
+    const signIn = !errorCode && !verification && !authOffline && isSignInRequired(err), cleared = signIn && generation !== undefined ? account.invalidate(generation) : undefined;
     const signedOut = signIn || err instanceof AccountChanged && err.lost;
     const detail = signIn ? signInDetail(err) : "";
     const exitFailure = err instanceof ProcessExited ? classifyProcessExit(err.code, err.stderr) : undefined;
+    const wrongArch = !exitFailure && isWrongArchError(err);
+    const permDenied = !exitFailure && !wrongArch && isPermissionDeniedError(err);
     const mcpInit = isMcpInitFailure(err);
-    const diskFull = !exitFailure && !mcpInit && isDiskFullError(err);
+    const diskFull = !exitFailure && !wrongArch && !permDenied && !mcpInit && isDiskFullError(err);
+    const acpQuota = !errorCode && !verification && !signIn && !authOffline && err instanceof AcpError && err.code === ACP_QUOTA_EXCEEDED
+      ? classifyAcpRpcError(err.code, err.data, acpErrorText(err), now()) : undefined;
     const base = errorCode ? (err instanceof Error && err.message ? err.message : TURN_FOLDER_MESSAGES[errorCode])
       : verification ? copy.error.accountVerification
+      : authOffline ? copy.error.authOffline
       : signIn ? (detail ? `${copy.error.signInRequired} ${detail}` : copy.error.signInRequired)
       : exitFailure ? exitFailure.message
+      : wrongArch ? copy.error.wrongArchitecture
+      : permDenied ? copy.error.permissionDenied
       : mcpInit ? copy.error.mcpServerInitFailed
       : diskFull ? copy.error.diskFull
+      : acpQuota ? acpQuota.message
       : err instanceof AgyError ? err.message : copy.error.turnFailed;
     const message = errorCode ? base : copy.error.withSettingsLink(base, signInLink);
     const failedModel = err instanceof ModelUnavailableError ? err.model.trim() : "";
+    const acpText = err instanceof AcpError ? acpErrorText(err) : "";
+    const connectionLost = !signedOut && !verification && !errorCode && (
+      authOffline
+      || (err instanceof TurnProviderError ? err.connectionLost
+        : err instanceof AcpError ? !acpQuota && !exitFailure && !wrongArch && !permDenied && !mcpInit && !diskFull && !hasHttpStatus(acpText, undefined, err.data) && isConnectionLostMessage(acpText)
+        : isConnectionLostMessage(base))
+    );
     return {
       message,
       errorCode,
       signedOut,
+      connectionLost,
       failedModel: failedModel && failedModel.length <= 200 ? failedModel : undefined,
       notify: !(err instanceof AccountChanged || err instanceof AccountChanging || signIn && cleared === false),
       stopped: err instanceof AccountChanged && !err.lost,
     };
+  }
+  async function resolveUnconfirmedSignIn(err: unknown, generation: number | undefined, signal?: AbortSignal) {
+    if (!isAmbiguousSignInError(err)) return err;
+    if (signal?.aborted || disposed) return err;
+    const fallback = err instanceof UnconfirmedSignInRequired && err.fallbackError !== undefined ? err.fallbackError : new AgyError(copy.error.turnFailed);
+    if (generation !== undefined && generation !== account.generation) return new AccountChanged(account.lastChange === "lost");
+    if (generation === undefined) return fallback;
+    const status = await account.confirmSignedOut(generation, signal);
+    if (signal?.aborted || disposed) return err;
+    if (generation !== account.generation) return new AccountChanged(account.lastChange === "lost");
+    if (status === "offline") return new AuthOfflineError();
+    if (status === "signed-out") return err instanceof UnconfirmedSignInRequired ? err.causeError : err;
+    return fallback;
   }
   function scanMcp(proc: Proc, signal: AbortSignal) {
     const path = proc.profile;
@@ -571,7 +666,7 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
         const released = releasedCommands(slot.ctrl.parking?.carryover, at);
         const task = async (sig: AbortSignal) => {
           if (slot.baselineTask) await withSignal(slot.baselineTask, sig);
-          return files.live(id, sig, slot.baseline, proc.startedAt, now(), released);
+          return files.live(id, sig, slot.baseline, proc.startedAt, now(), released, slot.turnPromptSentAt);
         };
         void deadline(proc.rpc.gone, HOLD_PROBE_TIMEOUT_MS, task).catch(() => "unknown" as const)
           .then(work => { if (warm.get(lane) === slot) ctrl.onLiveWork(probe, now(), work); });
@@ -585,9 +680,9 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
       options: Array.isArray(opened.configOptions) ? opened.configOptions : [], defaults: { ...previous?.defaults }, commands: proc.updating.get(id),
       answeredModel: previous?.answeredModel, digest: previous?.lastInstructionsDigest,
       context: metrics?.context, cost: metrics?.cost ?? (savedCost !== undefined && Number.isFinite(savedCost) && savedCost >= 0 ? savedCost : undefined),
-      compactions: metrics?.compactions ?? 0, coveredCompactions: 0, mcpReady: mcp ? startMcpWait(id, mcp, proc.rpc.gone) : undefined,
+      compactions: metrics?.compactions ?? 0, coveredCompactions: 0, modelBound: false, mcpReady: mcp ? startMcpWait(id, mcp, proc.rpc.gone) : undefined,
       hookEffects: pending?.hookEffects ?? new Map(), pendingHookNotices: pending?.notices ?? [],
-      lastAssistantText: pending?.lastAssistantText ?? "", resetAssistantText: pending?.resetAssistantText ?? false, lastAssistantTextCapped: pending?.lastAssistantTextCapped ?? false,
+      lastAssistantText: pending?.lastAssistantText ?? "", resetAssistantText: pending?.resetAssistantText ?? false, lastAssistantTextCapped: pending?.lastAssistantTextCapped ?? false, assistantLeak: pending?.assistantLeak ?? createLeakScanner(),
       heldCalls: new Map(), heldPermissions: new Set(), outlivingSteers: 0, get hasOutlivingSteer() { return this.outlivingSteers > 0; },
       wirePrompts: new Set<WirePrompt>(),
       get openWirePrompts() { return this.wirePrompts.size; },
@@ -628,6 +723,8 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
   async function authenticate(proc: Proc, signal: AbortSignal) {
     try { await proc.rpc.call("authenticate", { methodId: proc.authMethod ?? proc.auth.method }, signal); }
     catch (err) {
+      const offline = await upgradeAuthOffline(setupFolder, proc.folder?.folder, err, signal);
+      if (offline instanceof AuthOfflineError) throw offline;
       if (usesBrowser(proc.auth.method) && signal.reason instanceof SetupTimeoutError) throw new SignInRequired();
       throw authFailure(err);
     }
@@ -703,13 +800,15 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
     try {
       if (req.event === "stop") {
         if (!isSubagent) {
+          if (session?.compacting) return HOOK_EMPTY;
+          const lastAssistant = readAssistantText(target);
           const res = await dispatch("Stop", {
             session_id: target.id, cwd: target.cwd, hook_event_name: "Stop",
             ...(transcriptPath && { transcript_path: transcriptPath }),
             stop_hook_active: req.input.continuationActive === true,
-            ...(target.lastAssistantText && { last_assistant_message: target.lastAssistantText }),
+            ...(lastAssistant && { last_assistant_message: lastAssistant }),
           });
-          const translated = res.ok ? translateStopOutput(res.output) : HOOK_EMPTY;
+          const translated = res.ok ? translateStopOutput(res.output, req.input) : HOOK_EMPTY;
           const textTarget = session ?? proc.sessions.get(target.id) ?? target;
           if (translated.decision === "continue") {
             clearAssistantText(textTarget);
@@ -725,7 +824,7 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
             ...(transcriptPath && { transcript_path: transcriptPath }),
             stop_hook_active: req.input.continuationActive === true,
           });
-          const translated = res.ok ? translateStopOutput(res.output) : HOOK_EMPTY;
+          const translated = res.ok ? translateStopOutput(res.output, req.input) : HOOK_EMPTY;
           if (translated.decision !== "continue") target.hookEffects.delete(scopeId);
           return translated;
         }
@@ -837,11 +936,12 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
           if (!mayClear(done)) throw new AgyError(copy.error.profileFailed);
         }
       }
-      const [launch, bridge] = await Promise.all([
-        account.launch(proc.auth, signal, { extra: ["--process-per-session", "--dangerously-skip-permissions", "--add-dir", cwd], plan }),
-        ensureHookBridge(signal),
-      ]);
+      const bridge = await ensureHookBridge(signal);
       if (!bridge) throw cancellation();
+      const launch = await account.launch(proc.auth, signal, {
+        extra: ["--process-per-session", "--dangerously-skip-permissions", "--add-dir", cwd],
+        plan,
+      });
       const secret = crypto.randomUUID();
       proc.hookSecret = secret; proc.hookUrl = bridge.url;
       hookProcs.set(secret, proc);
@@ -866,7 +966,13 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
         proc.phase = "draining_leaked"; throw new Retired();
       }
       if (outdatedAcpVersion(proc.version)) throw new AgyError(copy.status.outdated(proc.version ?? ""));
-      await authenticate(proc, signal);
+      try { await authenticate(proc, signal); }
+      catch (err) {
+        if (isSignInRequired(err) && !(err instanceof SignInRequired && AUTH_GRANT_RE.test(err.detail)) && !(err instanceof AcpError && AUTH_GRANT_RE.test(acpErrorText(err)))) {
+          throw new UnconfirmedSignInRequired(err);
+        }
+        throw err;
+      }
       if (proc.phase !== "starting" || hookBridge.phase !== "open" || hookBridge.server.url !== proc.hookUrl) {
         proc.phase = "draining_leaked"; throw new Retired();
       }
@@ -903,7 +1009,7 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
     if (proc && (proc.generation !== generation || proc.identity !== identity)) {
       closeRpc(proc.rpc); evict(proc, "replaced"); proc = undefined;
     }
-    if (proc && proc.auth.method === AGENT_PLATFORM && !waking && proc.phase === "ready" && now() - proc.startedAt >= ADC_MAX_PROCESS_AGE_MS) {
+    if (proc && proc.auth.method === AGENT_PLATFORM && needsAdcAgeRecycle(proc.version) && !waking && proc.phase === "ready" && now() - proc.startedAt >= ADC_MAX_PROCESS_AGE_MS) {
       const busy = isProcessInUse(proc, runs, reservations, run) ||
         [...proc.sessions.values()].some(s => s.ctrl.phase !== "closed" && !isQuietSlot(s));
       if (!busy) {
@@ -918,6 +1024,7 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
       let created!: Proc;
       const rpc = createAcp(({ sessionId, update, _meta }) => {
         if (!update || typeof update !== "object") return;
+        created.resumingReset.get(sessionId)?.();
         const replay = _meta?.isReplay === true, child = multiplexedChildSessionId(sessionId, update);
         if (child !== undefined) { if (!replay) for (const s of created.sessions.values()) s.progress?.(child, update); return; }
         if (update.sessionUpdate === "available_commands_update") created.updating.set(sessionId, commands(update.availableCommands));
@@ -944,6 +1051,7 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
         if (created.hookSecret) hookProcs.delete(created.hookSecret);
         created.pendingSessions.clear();
         created.openHooks.clear();
+        created.resumingReset.clear();
         evict(created, "unhealthy");
         const folder = created.folder;
         if (!disposed && wasActive && setupFolder && isCrashLogCandidate(reason)) {
@@ -958,7 +1066,7 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
         }
       }, (sid, closed) => { for (const s of created.sessions.values()) s.progress?.(sid, undefined, closed); });
       proc = created = { member, lane, ...(run.ephemeral && { ephemeral: true }), agent, auth, identity, generation, rpc, phase: "starting", ready: Promise.resolve({}),
-        active: 0, startedAt: now(), sessions: new Map(), pendingSessions: new Map(), openHooks: new Map(), updating: new Map(), openingMetrics: new Map() };
+        active: 0, startedAt: now(), sessions: new Map(), pendingSessions: new Map(), openHooks: new Map(), updating: new Map(), openingMetrics: new Map(), resumingReset: new Map() };
       processes.add(proc);
       proc.ready = initialize(proc, cwd, savedRow).catch(async err => {
         if (proc!.hookSecret) hookProcs.delete(proc!.hookSecret);
@@ -1028,7 +1136,7 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
     const cwd = typeof params.cwd === "string" ? params.cwd : "";
     const addPending = (id: string) => {
       if (!proc.pendingSessions.has(id)) {
-        proc.pendingSessions.set(id, { id, member: run.member, cwd, hookEffects: new Map(), notices: [], lastAssistantText: "", resetAssistantText: false, lastAssistantTextCapped: false });
+        proc.pendingSessions.set(id, { id, member: run.member, cwd, hookEffects: new Map(), notices: [], lastAssistantText: "", resetAssistantText: false, lastAssistantTextCapped: false, assistantLeak: createLeakScanner() });
       }
     };
     for (;;) {
@@ -1036,10 +1144,17 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
       let requestedAt = 0, pendingId: string | undefined;
       if (cur?.id) { pendingId = cur.id; addPending(cur.id); }
       try {
+        const resumeId = method === "session/resume" ? cur?.id : undefined;
+        const registerActivity = resumeId
+          ? (reset: () => void) => {
+            proc.resumingReset.set(resumeId, reset);
+            return () => { if (proc.resumingReset.get(resumeId) === reset) proc.resumingReset.delete(resumeId); };
+          }
+          : undefined;
         const opening = setupCall(proc.rpc, method, cur ? { ...params, sessionId: cur.id } : params, undefined, () => {
           if (!foreground(proc)) return new Retired();
           requestedAt = now();
-        });
+        }, registerActivity);
         void opening.then(res => {
           const id = previous?.id ?? res.sessionId;
           if (signal.aborted && typeof id === "string" && id) { proc.pendingSessions.delete(id); proc.openingMetrics.delete(id); proc.updating.delete(id); void closeNative(proc, caps, id); }
@@ -1066,11 +1181,19 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
           try { await reauthenticate(proc, signal); }
           catch (reauthErr) {
             signal.throwIfAborted();
-            if (reauthErr instanceof AccountVerificationRequired || reauthErr instanceof SignInRequired || reauthErr instanceof SetupTimeoutError || reauthErr instanceof ProcessExited ||
+            if (reauthErr instanceof AuthOfflineError || reauthErr instanceof AccountVerificationRequired || reauthErr instanceof SetupTimeoutError || reauthErr instanceof ProcessExited ||
               proc.rpc.gone.aborted || !(reauthErr instanceof AcpError || reauthErr instanceof AgyError)) throw reauthErr;
+            if (reauthErr instanceof SignInRequired) {
+              if (AUTH_GRANT_RE.test(reauthErr.detail)) throw reauthErr;
+              throw new UnconfirmedSignInRequired(reauthErr);
+            }
+            if (reauthErr instanceof AcpError && isSignInRequired(reauthErr)) {
+              if (AUTH_GRANT_RE.test(acpErrorText(reauthErr))) throw reauthErr;
+              throw new UnconfirmedSignInRequired(reauthErr);
+            }
             const authSuffix = reauthErr instanceof AgyError && reauthErr.message.startsWith(`${copy.error.authFailed} `)
               ? reauthErr.message.slice(copy.error.authFailed.length + 1) : reauthErr.message;
-            throw new SignInRequired(signInDetail(reauthErr) || safeAuthReason(authSuffix) || signInDetail(err));
+            throw new UnconfirmedSignInRequired(new SignInRequired(signInDetail(reauthErr) || safeAuthReason(authSuffix) || signInDetail(err)), reauthErr);
           }
         }
         else {
@@ -1116,7 +1239,7 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
     } else {
       const serve = withRoom(() => host.serve(async message => {
         const req = (message ?? {}) as Json;
-        if (req.method === "notifications/cancelled") { slot?.heldCalls.get(req.params?.requestId)?.release(false); return; }
+        if (req.method === "notifications/cancelled") { slot?.heldCalls.get(req.params?.requestId)?.release(false, true); return; }
         if (req.method !== "tools/call") return trackTool(run.member, (slot?.handler ?? fallback)(message));
         if (slot?.tools) return slot.tools(message);
         if (slot && (slot.ctrl.parked || slot.ctrl.phase === "acquiring") && slot.ctrl.parking?.supportsWake &&
@@ -1147,39 +1270,50 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
     }
   }
   async function applySettings(slot: Session, delivery: Delivery, signal: AbortSignal, allowRetiring = false, fresh = false, resumed = false) {
-    const { model, effort } = selected(delivery);
-    for (const [cat, explicit] of [["model", model], ["thought_level", effort]] as const) {
-      const row = slot.options.find(o => o.category === cat), offered = choices(row?.options);
-      const key = cat === "model" ? cat : `${cat}/${optVal(slot, "model") ?? ""}`;
-      if (row && slot.defaults[key] === undefined) slot.defaults[key] = row.currentValue;
-      const val = explicit || slot.defaults[key];
-      if (cat === "model" && !offered.length && (!!row || slot.options.length > 0 || fresh || resumed && !!explicit)) {
-        retireProc(slot.proc);
-        throw new AgyError(slot.proc.auth.method === AGENT_PLATFORM ? copy.error.catalogUnavailableAgentPlatform : copy.error.catalogUnavailable);
-      }
-      if (!val || row?.currentValue === val) continue;
-      const avail = offered.some(i => i.id === val), action = settingOutcome(cat, !!explicit, avail);
-      if (action === "fail" || action === "set" && !row)
-        throw cat === "model" ? new ModelUnavailableError(val) : new AgyError(copy.error.settingNotOffered);
-      if (action === "skip" || !row) {
-        if (!explicit) { if (typeof row?.currentValue === "string") slot.defaults[key] = row.currentValue; else delete slot.defaults[key]; }
-        continue;
-      }
-      let resp: Json;
-      try {
-        resp = await setupCall(slot.proc.rpc, "session/set_config_option", { sessionId: slot.id, configId: row.id, value: val }, signal,
-          () => foreground(slot.proc) || allowRetiring && slot.proc.phase === "retiring" ? undefined : new Retired());
-      } catch (err) {
-        if (settingOutcome(cat, !!explicit, avail, err) === "skip") continue;
-        if (action === "set" && err instanceof AcpError && err.code === -32602)
+    const releasePerm = slot.proc.rpc.allowWhile(slot.id, signal);
+    try {
+      const { model, effort } = selected(delivery);
+      for (const [cat, explicit] of [["model", model], ["thought_level", effort]] as const) {
+        const row = slot.options.find(o => o.category === cat), offered = choices(row?.options);
+        const key = cat === "model" ? cat : `${cat}/${optVal(slot, "model") ?? ""}`;
+        if (row && slot.defaults[key] === undefined) slot.defaults[key] = row.currentValue;
+        const val = explicit || slot.defaults[key];
+        if (cat === "model" && !offered.length && (!!row || slot.options.length > 0 || fresh || resumed && !!explicit)) {
+          retireProc(slot.proc);
+          throw new AgyError(slot.proc.auth.method === AGENT_PLATFORM ? copy.error.catalogUnavailableAgentPlatform : copy.error.catalogUnavailable);
+        }
+        const avail = offered.some(i => i.id === val);
+        const bindModel = cat === "model" && !slot.modelBound && !!val && !!row && avail;
+        if (!val || row?.currentValue === val && !bindModel) {
+          if (cat === "model" && !!val && row?.currentValue === val) slot.modelBound = true;
+          continue;
+        }
+        const action = settingOutcome(cat, !!explicit, avail);
+        if (action === "fail" || action === "set" && !row)
           throw cat === "model" ? new ModelUnavailableError(val) : new AgyError(copy.error.settingNotOffered);
-        throw err;
+        if (action === "skip" || !row) {
+          if (!explicit) { if (typeof row?.currentValue === "string") slot.defaults[key] = row.currentValue; else delete slot.defaults[key]; }
+          continue;
+        }
+        let resp: Json;
+        try {
+          resp = await setupCall(slot.proc.rpc, "session/set_config_option", { sessionId: slot.id, configId: row.id, value: val }, signal,
+            () => foreground(slot.proc) || allowRetiring && slot.proc.phase === "retiring" ? undefined : new Retired());
+        } catch (err) {
+          if (settingOutcome(cat, !!explicit, avail, err) === "skip") continue;
+          if (action === "set" && err instanceof AcpError && err.code === -32602)
+            throw cat === "model" ? new ModelUnavailableError(val) : new AgyError(copy.error.settingNotOffered);
+          throw err;
+        }
+        learn(slot, resp.configOptions);
+        if (slot.options.find(o => o.id === row.id)?.currentValue !== val) {
+          const msg = action === "set" ? copy.error.settingNotOffered : copy.error.settingRejected;
+          throw cat === "model" ? new ModelUnavailableError(val, msg) : new AgyError(msg);
+        }
+        if (cat === "model") slot.modelBound = true;
       }
-      learn(slot, resp.configOptions);
-      if (slot.options.find(o => o.id === row.id)?.currentValue !== val) {
-        const msg = action === "set" ? copy.error.settingNotOffered : copy.error.settingRejected;
-        throw cat === "model" ? new ModelUnavailableError(val, msg) : new AgyError(msg);
-      }
+    } finally {
+      releasePerm();
     }
   }
   async function drive(slot: Session, run: Run, ownerSignal: AbortSignal, record: ToolLog, fulfilled: DriveArgs)
@@ -1195,7 +1329,7 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
     let sequence = 0, release: (() => void) | undefined, question: Promise<unknown> | undefined, previousStep = "";
     let settleVerifiedSteers: ((retired: boolean) => void) | undefined;
     const runningTools = new Set<Promise<unknown>>(), stepTools = new Map<string, ToolSnapshot>();
-    type Obs = { abort: AbortController; started: boolean; slash: boolean; output: boolean; tool: boolean; text: string; usage: boolean; previousCost: number };
+    type Obs = { abort: AbortController; started: boolean; slash: boolean; output: boolean; tool: boolean; sawBlankMessage: boolean; sawThought: boolean; text: string; usage: boolean; previousCost: number };
     const livePrompts = new Map<number, Obs>(), observations = new Map<number, Obs>(), readingOutcomes = new Set<number>(), deferred = new Map<number, () => void>();
     const turnWirePrompts = new Set<WirePrompt>();
     let resolveDone!: (v: TurnEnd) => void, rejectDone!: (e: unknown) => void;
@@ -1229,9 +1363,16 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
       if (host.sessionFiles) return { ...row, plannerFinal: await files.plannerFinal(id, row.max, readSig).catch(() => false) };
       return allowUnverified ? { ...row, plannerFinal: row.plannerFinal ?? true } : row;
     }
+    async function resolveCompletedPlanner(last: SessionLog | undefined, turnSince: number, readSig: AbortSignal) {
+      if (last?.type !== 17) return;
+      if (last.completedPlannerResponse !== undefined) return last.completedPlannerResponse;
+      if (!host.sessionFiles) return;
+      const transcript = await files.transcript(id, readSig).catch(() => undefined);
+      return hasTranscriptCompletedPlannerResponse(transcript, turnSince);
+    }
     async function pendingReply(readSig: AbortSignal, include: boolean) {
       if (slot.baselineTask) await withSignal(slot.baselineTask, readSig).catch(() => undefined);
-      return files.pending(id, cwd, readSig, slot.baseline, include);
+      return files.pending(id, cwd, readSig, slot.baseline, include, slot.turnPromptSentAt);
     }
     function failTransport(error: unknown) {
       if (!driving || completed || machine.retiring) return;
@@ -1239,7 +1380,9 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
       if (!rpc.connected || lost?.aborted && !ownerSignal.aborted) run.terminalize = true;
       const exitFailure = error instanceof ProcessExited ? classifyProcessExit(error.code, error.stderr) : undefined;
       const message = exitFailure?.message
-        ?? (isMcpInitFailure(error) ? copy.error.mcpServerInitFailed
+        ?? (isWrongArchError(error) ? copy.error.wrongArchitecture
+          : isPermissionDeniedError(error) ? copy.error.permissionDenied
+          : isMcpInitFailure(error) ? copy.error.mcpServerInitFailed
           : error instanceof AgyError ? error.message : copy.error.processDisconnected);
       machine.onTransportFailed(now(), message);
       if (!completed) { completed = true; disableSteer(); clearTimer(); abortPrompts(error); rejectDone(error); }
@@ -1294,7 +1437,7 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
         if (!after || after.max <= since || after.type !== 15 || after.status !== 3) return { after };
         if (slot.baselineTask) await withSignal(slot.baselineTask, s).catch(() => undefined);
         const [inboxRes, swarmRes] = await Promise.all([
-          files.pendingState(id, cwd, s, slot.baseline, inc).catch(() => ({ status: "unknown" as const, transcript: undefined })),
+          files.pendingState(id, cwd, s, slot.baseline, inc, slot.turnPromptSentAt).catch(() => ({ status: "unknown" as const, transcript: undefined })),
           files.swarmProgress(id, s, proc.startedAt).catch(() => ({ status: "unknown" as const })),
         ]);
         const finalState = inboxRes.transcript !== undefined
@@ -1352,9 +1495,19 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
       }, res => machine.onHookContinueBaseline(seq, now(), res ?? { status: "failed" }), false),
       probeHoldLog: (seq, since, turnSince) => {
         const base = machine.holdBaseline;
-        runProbe(s => probeLog(since, s, turnSince), log => {
+        runProbe(async s => {
+          const log = await probeLog(since, s, turnSince);
+          const row = base && logStepAfter(base, log);
+          const completedPlanner = row?.type === 17 ? await resolveCompletedPlanner(row, turnSince, s) : undefined;
+          return { log, completedPlanner };
+        }, res => {
+          const log = res?.log;
           if (log) slot.log = log;
-          machine.onHoldLog(seq, now(), log, turnFailure("end_turn", base && logStepAfter(base, log), now(), answeredPreviously(), model()));
+          const row = base && logStepAfter(base, log);
+          const err = turnFailure("end_turn", row, now(), answeredPreviously(), model(), res?.completedPlanner);
+          const reusable = isReusableFailure(err);
+          if (reusable) keepAlive = true;
+          machine.onHoldLog(seq, now(), log, reusable && err ? { ...err, keepProcess: true } : err);
         });
       },
       probePendingReply: (seq, inc) => runProbe(s => pendingReply(s, inc), v => machine.onReplyProbe(seq, now(), !!v)),
@@ -1362,6 +1515,7 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
       seedSwarm: seq => runProbe(s => files.swarmProgress(id, s, proc.startedAt), v => machine.onSwarmSeed(seq, v), false),
       probeSwarm: seq => runProbe(s => files.swarmProgress(id, s, proc.startedAt), v => machine.onSwarmProbe(seq, now(), v ?? { status: "unknown" }), false),
       captureBaseline: inc => { if (run.place && !run.ephemeral) captureBaseline(slot, inc); },
+      onAwaitingResume: () => record({ type: "notice", severity: "info", title: copy.activity.retryingAuth }),
       sendContinue: () => {
         const prev = machine.promptSeq;
         void submit([{ type: "text", text: "continue" }], { continuation: prev }).catch(err => {
@@ -1369,7 +1523,7 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
           if (!completed && machine.promptSeq === prev) failTransport(err);
         });
       },
-      sendFollowUp: () => { void submit([{ type: "text", text: copy.followUpPrompt }]).catch(failTransport); },
+      sendFollowUp: () => { void submit([{ type: "text", text: copy.followUpPrompt }], { followUp: true }).catch(failTransport); },
       requireRestart: () => retireProc(proc),
       terminalizeTools: (ids, status) => { for (const toolCallId of ids) record({ type: "update", data: { sessionUpdate: "tool_call_update", toolCallId, status } }); },
       reportChildFrame: data => display(data, false),
@@ -1407,8 +1561,15 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
       const out = observations.get(machine.promptSeq), kind = data.sessionUpdate;
       if (out) {
         if (AGENT_TEXT_UPDATES.has(kind) && data.content != null) {
-          out.output ||= typeof data.content.text === "string" ? !!data.content.text.trim() : data.content.type !== "text";
-          if ((kind === "agent_message" || kind === "agent_message_chunk") && typeof data.content.text === "string" && out.text.length < 512) out.text += data.content.text;
+          const isThought = kind === "agent_thought" || kind === "agent_thought_chunk";
+          const isMsg = kind === "agent_message" || kind === "agent_message_chunk";
+          const hasText = typeof data.content.text === "string" ? !!data.content.text.trim() : data.content.type !== "text";
+          out.output ||= hasText;
+          if (isThought && hasText) out.sawThought = true;
+          if (isMsg && typeof data.content.text === "string") {
+            if (data.content.text.length > 0 && !data.content.text.trim()) out.sawBlankMessage = true;
+            if (out.text.length < 512) out.text += data.content.text;
+          }
         }
         if (isToolUpdateKind(kind)) out.output = out.tool = true;
         if (kind === "plan" || kind === "plan_update") out.output = true;
@@ -1470,19 +1631,20 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
       const seq = ++sequence, abort = new AbortController();
       let submittedModel = model() ?? "";
       const txt = content.find(r => r.type === "text")?.text, slashCommand = typeof txt === "string" && isSlashCommand(txt);
-      const prompt: Obs = { abort, started: false, slash: slashCommand, output: false, tool: false, text: "", usage: false, previousCost: 0 };
+      const prompt: Obs = { abort, started: false, slash: slashCommand, output: false, tool: false, sawBlankMessage: false, sawThought: false, text: "", usage: false, previousCost: 0 };
       livePrompts.set(seq, prompt);
       const begin = () => {
         submittedModel = model() ?? submittedModel;
         prompt.started = true; prompt.previousCost = slot.cost ?? 0; observations.set(seq, prompt);
         for (const k of observations.keys()) if (k !== machine.promptSeq && k !== seq && !machine.hasPriorPrompt(k)) observations.delete(k);
         if (!deferredStart) clearAssistantText(slot);
+        if (!compact && !hooks.human && hooks.continuation === undefined && !hooks.followUp) slot.turnPromptSentAt = now();
         started = active = true;
         machine.onPromptStarted(now(), seq, before, hooks.human);
       };
       const deferredStart = started && hooks.delivery !== undefined;
       if (!deferredStart) begin();
-      const admissionTimer = deferredStart ? setTimeout(() => abort.abort(new AgyError(copy.error.silent)), PROMPT_SILENCE_MS) : undefined;
+      const cancelAdmission = deferredStart ? scheduleSleepAware(() => abort.abort(new AgyError(copy.error.silent)), PROMPT_SILENCE_MS, now) : undefined;
       const write = { confirmed: false };
       let resolveWritten!: () => void;
       const outgoing = new Promise<void>(r => { resolveWritten = r; });
@@ -1499,7 +1661,7 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
       const response = rpc.call("session/prompt", { sessionId: id, prompt: content }, anySig(abort.signal, lost), () => {
         write.confirmed = true; hooks.written?.(() => abort.abort(new PromptSkipped(false)), seq); resolveWritten();
       }, () => {
-        clearTimeout(admissionTimer);
+        cancelAdmission?.();
         if (signal.aborted || completed || machine.inactive) return new PromptSkipped(false);
         if (hooks.delivery?.current() === false) return new PromptSkipped(true);
         if (hooks.canWrite?.() === false) return hooks.human ? new PromptSkipped(false) : new Retired();
@@ -1525,18 +1687,22 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
             return machine.onPromptSettled(seq, now(), res.stopReason, { requested: ownerSignal.aborted });
           if (res.stopReason === "error") {
             const raw = typeof res.error?.message === "string" ? res.error.message : "";
-            const classified = raw ? classifyErrorText(raw, now(), submittedModel) : undefined;
+            const classified = raw ? classifyErrorText(raw, now(), submittedModel, res.error) : undefined;
             if (classified?.signInRequired) return failTransport(new SignInRequired(classified.detail));
+            const keepProcess = !!classified && isReusableFailure(classified);
+            if (keepProcess) keepAlive = true;
             return machine.onPromptSettled(seq, now(), "error", classified
-              ? { failure: classified, keepProcess: !classified.broken && !classified.retry }
+              ? { failure: classified, keepProcess }
               : { errorMessage: raw ? providerFailureMessage(raw) : undefined });
           }
           machine.onPromptWireSettled(seq); readingOutcomes.add(seq);
           void (async () => {
-            const after = before ? await probe(s => probeLog(before.max, s, logTurnStart(before, machine.firstBaseline))) : undefined;
+            const turnSince = before ? logTurnStart(before, machine.firstBaseline) : -1;
+            const after = before ? await probe(s => probeLog(before.max, s, turnSince)) : undefined;
             const last = before && logStepAfter(before, after), holdBaseline = after ?? before;
             const ev = last ?? (before && after && (!before.inode || before.inode === after.inode) ? after : undefined);
-            let failure = turnFailure(res.stopReason, last, now(), answeredPreviously(), submittedModel);
+            const completedPlanner = last?.type === 17 ? await probe(s => resolveCompletedPlanner(last, turnSince, s)) : undefined;
+            let failure = turnFailure(res.stopReason, last, now(), answeredPreviously(), submittedModel, completedPlanner);
             let hasPending = false;
             if (!failure && res.stopReason === "end_turn" &&
               !isCorroboratedLostConnection({ text: prompt.text, sawTool: prompt.tool, after: ev }) &&
@@ -1547,13 +1713,18 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
             runInOrder(seq, () => {
               if (!failure && res.stopReason === "end_turn") {
                 if (isCorroboratedLostConnection({ text: prompt.text, sawTool: prompt.tool, after: ev }))
-                  failure = { message: copy.error.connectionLost, broken: false, retry: false };
+                  failure = { message: copy.error.connectionLost, broken: false, retry: false, connectionLost: true };
                 else if (!machine.hookTerminated && !hasPending && isSilentEmptyTurn({ sawOutput: prompt.output, hasUsage: prompt.usage || hasUsage(res.usage), before, after, slashCommand }))
                   failure = { message: copy.error.emptyTurn, broken: false, retry: false };
               }
               if (!failure && (!slashCommand || prompt.usage || hasUsage(res.usage))) providerConfirmed = true;
               if (holdBaseline) slot.log = holdBaseline;
-              machine.onPromptSettled(seq, now(), res.stopReason, { failure, holdBaseline });
+              const blankReply = !failure && res.stopReason === "end_turn" && !slashCommand &&
+                (hooks.delivery ?? delivery)?.trigger.type === "mention" &&
+                prompt.sawBlankMessage && !prompt.sawThought && !prompt.output && !prompt.tool && !run.reply.posted;
+              const keepProcess = isReusableFailure(failure);
+              if (keepProcess) keepAlive = true;
+              machine.onPromptSettled(seq, now(), res.stopReason, { failure, holdBaseline, keepProcess, blankReply });
             });
           })().catch(failTransport).finally(() => { readingOutcomes.delete(seq); });
         });
@@ -1577,6 +1748,7 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
           const restored = machine.promptSeq, prior = observations.get(restored);
           if (prior && prior !== prompt) {
             prior.output ||= prompt.output; prior.tool ||= prompt.tool; prior.usage ||= prompt.usage;
+            prior.sawBlankMessage ||= prompt.sawBlankMessage; prior.sawThought ||= prompt.sawThought;
             prior.text = cut(prior.text + prompt.text, 512);
           }
           observations.delete(seq); hooks.blocked?.(err);
@@ -1585,7 +1757,7 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
             const prev = deferred.get(restored);
             if (prev) { deferred.delete(restored); prev(); return; }
             if (livePrompts.get(restored)?.started || readingOutcomes.has(restored) ||
-              machine.phase === "holding" || machine.phase === "waiting_steers" || machine.phase === "probing_hold_outcome") return;
+              machine.phase === "holding" || machine.phase === "waiting_steers" || machine.phase === "probing_hold_outcome" || machine.phase === "awaiting_resume") return;
           }
           return failTransport(err);
         }
@@ -1598,16 +1770,16 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
           if (turnEnded) return;
           if (hooks.continuation !== undefined) return machine.onContinuationFailed(seq, now(), rpc.connected && !lost?.aborted);
           runInOrder(seq, () => {
-            if (finalErr instanceof AcpError && !blocked && !isSignInRequired(finalErr) && (finalErr.code === -32602 || finalErr.code === -32603)) {
+            if (finalErr instanceof AcpError && !blocked && !isSignInRequired(finalErr) && (finalErr.code === ACP_QUOTA_EXCEEDED || finalErr.code === -32602 || finalErr.code === -32603)) {
               if (isMcpInitFailure(finalErr)) {
                 keepAlive = true;
-                return machine.onPromptSettled(seq, now(), "error", { failure: { message: copy.error.mcpServerInitFailed, broken: false, retry: false }, keepProcess: true });
+                return machine.onPromptSettled(seq, now(), "error", { failure: { message: copy.error.mcpServerInitFailed, broken: false, retry: false, keepProcess: true }, keepProcess: true });
               }
               const rawText = acpErrorText(finalErr);
-              const classified = classifyErrorText(rawText, now(), submittedModel);
+              const classified = classifyAcpRpcError(finalErr.code, finalErr.data, rawText, now(), submittedModel);
               if (classified?.signInRequired) return failTransport(new SignInRequired(classified.detail));
               if (classified || finalErr.code === -32602) {
-                keepAlive = !classified || !classified.broken && !classified.retry;
+                keepAlive = !classified || isReusableFailure(classified);
                 const usableClassified = classified && !(finalErr.code === -32602 && /^(?:invalid params|internal error|unknown error)$/i.test(classified.message));
                 if (usableClassified) {
                   return machine.onPromptSettled(seq, now(), "error", { failure: classified, keepProcess: keepAlive });
@@ -1616,7 +1788,7 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
                 const fallback = providerFailureMessage(finalErr.message);
                 const errorMessage = detail && !/^(?:invalid params|internal error|unknown error)$/i.test(detail)
                   ? detail : fallback || copy.error.acpRejected(finalErr.method, finalErr.code);
-                return machine.onPromptSettled(seq, now(), "error", { errorMessage });
+                return machine.onPromptSettled(seq, now(), "error", { errorMessage, keepProcess: keepAlive });
               }
             }
             if (blocked) retireProc(proc);
@@ -1628,7 +1800,7 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
       }).catch(failTransport);
       try { await Promise.race([outgoing, response]); }
       catch (err) { if (err instanceof PromptSkipped) return err.withdrawn ? "withdrawn" : false; throw err; }
-      finally { clearTimeout(admissionTimer); }
+      finally { cancelAdmission?.(); }
       return write.confirmed;
     }
     let submission = Promise.resolve();
@@ -1643,7 +1815,7 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
       next: Delivery; place: HarnessConversation; lane: Lane;
       written: boolean; laneReleased: boolean; scheduled: boolean;
       detached: boolean; verifiedDetached: boolean; countedOutliving: boolean; seq?: number;
-      res: SteerRes; abort?: () => void; timer?: ReturnType<typeof setTimeout>; restore?: () => void;
+      res: SteerRes; abort?: () => void; cancelTimer?: () => void; restore?: () => void;
       result: Promise<RunResult>; resolve: (v: Promise<RunResult> | RunResult) => void;
     };
     const steerItems: SteerItem[] = [];
@@ -1656,7 +1828,7 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
       i.countedOutliving = live;
       slot.outlivingSteers = Math.max(0, slot.outlivingSteers + (live ? 1 : -1));
     };
-    const clearSteerTimer = (i: SteerItem) => { clearTimeout(i.timer); i.timer = undefined; };
+    const clearSteerTimer = (i: SteerItem) => { i.cancelTimer?.(); i.cancelTimer = undefined; };
     const dropSteerRes = (i: SteerItem) => { if (reservations.delete(i.res)) changed(); };
     const finalizeSteer = (i: SteerItem, nextState: "accepted" | "accepted_cutoff" | "done") => {
       i.state = nextState; clearSteerTimer(i); dropSteerRes(i); syncSteerOutliving(i);
@@ -1664,10 +1836,12 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
     const steerFailureInfo = (resp: Json | undefined, err: unknown) => {
       if (err !== undefined) return failureInfo(err, run.generation);
       const rawErr = typeof resp?.error?.message === "string" ? resp.error.message : "";
-      const classified = rawErr ? classifyErrorText(rawErr) : undefined;
+      const classified = rawErr ? classifyErrorText(rawErr, undefined, undefined, resp?.error) : undefined;
       if (classified?.verificationRequired) return failureInfo(new AccountVerificationRequired(classified.verificationUrl), run.generation);
-      return classified?.signInRequired ? failureInfo(new SignInRequired(classified.detail), run.generation)
-        : { message: classified?.message ?? (rawErr ? providerFailureMessage(rawErr) : copy.error.providerTurnFailed), notify: false, stopped: false, signedOut: false };
+      if (classified?.signInRequired) return failureInfo(new SignInRequired(classified.detail), run.generation);
+      const message = classified?.message ?? (rawErr ? providerFailureMessage(rawErr) : copy.error.providerTurnFailed);
+      const connectionLost = classified?.connectionLost ?? (!hasHttpStatus(rawErr, undefined, resp?.error) && isConnectionLostMessage(rawErr));
+      return { message, notify: false, stopped: false, signedOut: false, connectionLost };
     };
     const releaseSteerLane = (i: SteerItem) => {
       if (i.laneReleased) return;
@@ -1835,8 +2009,9 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
               return;
             }
             const sections = parsePromptSections(built.text);
-            const text = steerText(defuseSlashCommands(built.text, advertisedCommands(proc.updating.get(id) ?? slot.commands)));
-            const steerBlocks = [{ type: "text", text }, ...(promptHook.additionalContext ? [{ type: "text", text: promptHook.additionalContext }] : []), ...built.blocks];
+            const opts = advertisedCommands(proc.updating.get(id) ?? slot.commands);
+            const text = steerText(defuseSlashCommands(built.text, opts, false));
+            const steerBlocks = [{ type: "text", text }, ...(promptHook.additionalContext ? [{ type: "text", text: defuseQuotedSlashCommands(promptHook.additionalContext, opts) }] : []), ...built.blocks];
             const accepted = await submit(steerBlocks, {
               delivery: next, human: true,
               canWrite: () => item.state === "pending" && active && foreground(proc) && !hasOpenRequests() && !machine.hasOpenQuestion(),
@@ -1883,7 +2058,9 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
                     isDiskFullError(err) || err instanceof ProcessExited && err.code !== 0 && err.code !== null;
                   if (!definitive || current || disposed || ownerSignal.aborted || !next.current()) return;
                   void (async () => {
-                    const finalErr = err !== undefined ? await upgradeProcDiskFull(proc, err) : undefined;
+                    let finalErr = err !== undefined ? await upgradeProcDiskFull(proc, err) : undefined;
+                    if (finalErr !== undefined) finalErr = await upgradeAuthOffline(setupFolder, proc.folder?.folder, finalErr, ownerSignal);
+                    if (finalErr !== undefined) finalErr = await resolveUnconfirmedSignIn(finalErr, run.generation, ownerSignal);
                     if (disposed || ownerSignal.aborted || !next.current()) return;
                     const info = steerFailureInfo(resp, finalErr);
                     if (info.stopped) return;
@@ -1903,10 +2080,13 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
                 flushSteers();
                 if (resp?.stopReason === "cancelled" || err === undefined && resp === undefined) { item.resolve(stopped); return; }
                 item.resolve((async () => {
-                  const finalErr = err !== undefined ? await upgradeProcDiskFull(proc, err) : undefined;
+                  let finalErr = err !== undefined ? await upgradeProcDiskFull(proc, err) : undefined;
+                  if (finalErr !== undefined) finalErr = await upgradeAuthOffline(setupFolder, proc.folder?.folder, finalErr, ownerSignal);
+                  if (finalErr !== undefined) finalErr = await resolveUnconfirmedSignIn(finalErr, run.generation, ownerSignal);
+                  if (disposed || ownerSignal.aborted) return stopped;
                   const info = steerFailureInfo(resp, finalErr);
                   if (turnEnded && !disposed && next.current()) await kit.reply(next.agent, nextPlace, info.message, { notifyOwner: info.notify }).catch(warning("failure reply"));
-                  return info.stopped ? stopped : failedOut(info.message, info.signedOut, run.renewalAtStart);
+                  return info.stopped ? stopped : failedOut(info.message, info.signedOut, run.renewalAtStart, undefined, info.connectionLost);
                 })());
               },
             });
@@ -1941,6 +2121,7 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
     }
 
     try {
+      if (compact) slot.compacting = true;
       signal.throwIfAborted(); rpc.gone.throwIfAborted();
       if (delivery?.named && run.place?.topLevel && !run.ephemeral) slot.named = delivery.named;
       originalNamed = slot.named;
@@ -2023,12 +2204,16 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
           signal.throwIfAborted();
           if (!driving || completed || machine.inactive) return false;
           const opts = advertisedCommands(proc.updating.get(id) ?? slot.commands);
-          const include = digest !== undefined && sendInstructions(isSlashCommand(text), slot.compactions !== slot.coveredCompactions, slot.digest, digest);
+          const directOwner = delivery.trigger.type === "mention" && isDirectOwnerEvent(delivery.trigger.event, delivery.agent.owner);
+          const defusedText = defuseSlashCommands(text, opts, directOwner);
+          const include = digest !== undefined && sendInstructions(isSlashCommand(defusedText), slot.compactions !== slot.coveredCompactions, slot.digest, digest);
           const sections = parsePromptSections(text);
-          const blocks = [...(include && instr !== undefined ? [{ type: "text", text: defuseQuotedSlashCommands(instr, opts) }] : []),
-            { type: "text", text: defuseSlashCommands(text, opts) },
-            ...(promptHook.additionalContext ? [{ type: "text", text: promptHook.additionalContext }] : []),
-            ...attachments];
+          const blocks = [
+            { type: "text", text: defusedText },
+            ...(include && instr !== undefined ? [{ type: "text", text: defuseQuotedSlashCommands(instr, opts) }] : []),
+            ...(promptHook.additionalContext ? [{ type: "text", text: defuseQuotedSlashCommands(promptHook.additionalContext, opts) }] : []),
+            ...attachments,
+          ];
           return submit(blocks, { delivery, hasBefore: true, before, canWrite: () => foreground(proc) || keepRetiring && proc.phase === "retiring", written: () => {
             run.prompted = true; sent = true; baseCursor = cursor = firstPrepared?.cursor ?? cursor;
             if (include) { slot.digest = digest; slot.coveredCompactions = slot.compactions; }
@@ -2050,6 +2235,7 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
         if (final.failure?.signInRequired) throw new SignInRequired(final.failure.detail);
         if (final.failure?.verificationRequired) throw new AccountVerificationRequired(final.failure.verificationUrl);
         if (final.failure?.modelUnavailable) throw new ModelUnavailableError(final.failure.modelUnavailable, final.failure.message);
+        if (final.failure?.connectionLost !== undefined) throw new TurnProviderError(final.failure.message, final.failure.connectionLost);
         throw new AgyError(final.failure?.message ?? copy.error.turnFailed);
       }
       if (providerConfirmed && run.generation !== undefined) account.clearVerification(run.generation, run.verificationAtStart);
@@ -2062,6 +2248,7 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
       if (final.hookTerminated) run.hookTerminated = true;
       return finishResult({ ok: true }, (sent || !!compact) && !final.retired);
     } finally {
+      if (compact) slot.compacting = false;
       endedModel = model() ?? "";
       driving = false; turnEnded = true; disableSteer();
       slot.frame = slot.progress = slot.tools = slot.handler = slot.hookNotice = slot.hookActivity = slot.hookContinued = undefined;
@@ -2073,7 +2260,7 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
       } else {
         for (const i of steerItems) syncSteerOutliving(i);
         if (hasPendingWritten() && !ending?.detached && proc.phase === "retiring" && outlivingCleanup === "none") outlivingCleanup = "close";
-        for (const i of steerItems) if (i.state === "pending" && i.timer === undefined) i.timer = setTimeout(() => expireSteer(i), PROMPT_SILENCE_MS);
+        for (const i of steerItems) if (i.state === "pending" && i.cancelTimer === undefined) i.cancelTimer = scheduleSleepAware(() => expireSteer(i), PROMPT_SILENCE_MS, now);
         flushSteers();
       }
       if (!sent) firstPrepared?.restore();
@@ -2088,7 +2275,8 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
           for (const entry of turnWirePrompts) if (slot.wirePrompts.has(entry)) entry.detachedTools = detachedIds;
         }
       }
-      if (!ending?.failure?.signInRequired && (ending?.reportBackground || keepAlive)) parkAfter(slot, true, signal, finalCarry, machine.wakes, run);
+      const keptParked = !ending?.failure?.signInRequired && (ending?.reportBackground || keepAlive) && parkAfter(slot, true, signal, finalCarry, machine.wakes, run);
+      if (keptParked && ending?.outcome === "failed" && hasReleasedRunningCommand(finalCarry, now())) run.keepCommands = true;
     }
   }
   async function execute(delivery: Delivery, run: Run, owner: AbortSignal, record: ToolLog, standalone?: StandaloneTurn["prompt"], usageWake?: string) {
@@ -2141,7 +2329,7 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
           let boundSlot: Session | undefined, boundFallback: McpHandler | undefined, preClosed = false;
           const serve = withRoom(() => host.serve(async message => {
             const req = (message ?? {}) as Json;
-            if (req.method === "notifications/cancelled") { boundSlot?.heldCalls.get(req.params?.requestId)?.release(false); return; }
+            if (req.method === "notifications/cancelled") { boundSlot?.heldCalls.get(req.params?.requestId)?.release(false, true); return; }
             if (req.method !== "tools/call") return boundFallback ? trackTool(run.member, (boundSlot?.handler ?? boundFallback)(message)) : mcpError(req.id, "No active turn");
             if (boundSlot?.tools) return boundSlot.tools(message);
             if (boundSlot && (boundSlot.ctrl.parked || boundSlot.ctrl.phase === "acquiring") && boundSlot.ctrl.parking?.supportsWake &&
@@ -2189,6 +2377,13 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
       } catch (err) {
         if (owner.aborted || disposed || !delivery.current() || run.generation !== account.generation) throw err;
         err = await upgradeProcDiskFull(proc, err, owner);
+        if (err instanceof UnconfirmedSignInRequired) {
+          const offline = await upgradeAuthOffline(setupFolder, proc?.folder?.folder, err.causeError, owner);
+          if (offline instanceof AuthOfflineError) throw offline;
+        } else if (isSignInRequired(err)) {
+          const offline = await upgradeAuthOffline(setupFolder, proc?.folder?.folder, err, owner);
+          if (offline instanceof AuthOfflineError) throw offline;
+        }
         if (owner.aborted || disposed || !delivery.current() || run.generation !== account.generation) throw err;
         if (err instanceof ReplaceProcess && !retry && !run.ephemeral) { void forget(run.member, run.key, err.saved.id); retry = err.next; }
         else if (err instanceof Retired && !retired) retired = true;
@@ -2241,13 +2436,15 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
       } catch (err) {
         if (expired()) { if (began) finishRec(record, "failed", copy.error.turnTimeout, r.terminalize); return failed(copy.error.turnTimeout); }
         if (signal.aborted || disposed) { if (began) finishRec(record, "stopped", undefined, r.terminalize); return stopped; }
+        err = await resolveUnconfirmedSignIn(err, r.generation, signal);
+        if (signal.aborted || disposed) { if (began) finishRec(record, "stopped", undefined, r.terminalize); return stopped; }
         const effectiveErr = r.folderFallback && !r.prompted &&
-          !turnFolderErrorCode(err) && !isSignInRequired(err) && !verificationChallenge(err) && !isDiskFullError(err) && !(err instanceof AccountChanged) &&
+          !turnFolderErrorCode(err) && !isSignInRequired(err) && !(err instanceof AuthOfflineError) && !verificationChallenge(err) && !isDiskFullError(err) && !(err instanceof AccountChanged) &&
           !(err instanceof AccountChanging) && !(err instanceof ModelUnavailableError) && !(err instanceof AttachmentError)
           ? new FallbackTurnError("fallback-session-unavailable")
           : err;
         const info = failureInfo(effectiveErr, r.generation);
-        if (began) finishRec(record, info.stopped ? "stopped" : "failed", info.stopped ? undefined : info.message, r.terminalize);
+        if (began) finishRec(record, info.stopped ? "stopped" : "failed", info.stopped ? undefined : info.message, r.terminalize, !info.stopped && r.keepCommands);
         if (r.place) {
           const activeOwner = r.owner ?? delivery;
           const failedModel = usesSavedModel(activeOwner, settings(activeOwner.config).model) ? info.failedModel : undefined;
@@ -2262,7 +2459,7 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
             warning("failure reply")(replyErr);
           }
         }
-        return info.stopped ? stopped : failedOut(info.message, info.signedOut, r.renewalAtStart, info.errorCode);
+        return info.stopped ? stopped : failedOut(info.message, info.signedOut, r.renewalAtStart, info.errorCode, info.connectionLost);
       }
     }, reserved);
     delivery.interruptible?.(async () => { run.stop.abort(); await run.result; });
@@ -2310,7 +2507,16 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
       parkAfter(slot, res.healthy, signal, res.carry, res.wakes);
       return res.result;
     } catch (err) {
-      if (!signal.aborted && !disposed) err = await upgradeProcDiskFull(proc, err, signal);
+      if (!signal.aborted && !disposed) {
+        err = await upgradeProcDiskFull(proc, err, signal);
+        if (err instanceof UnconfirmedSignInRequired) {
+          const offline = await upgradeAuthOffline(setupFolder, proc.folder?.folder, err.causeError, signal);
+          if (offline instanceof AuthOfflineError) throw offline;
+        } else if (isSignInRequired(err)) {
+          const offline = await upgradeAuthOffline(setupFolder, proc.folder?.folder, err, signal);
+          if (offline instanceof AuthOfflineError) throw offline;
+        }
+      }
       if (isMissingSessionError(err)) { void forget(run.member, run.key, row.id); throw new AgyError(copy.error.sessionUnavailable); }
       throw err;
     } finally {
@@ -2436,9 +2642,11 @@ function createRuntime(host: AgyHost, account: Account, kit: HarnessKit, store: 
           return res;
         } catch (err) {
           if (signal.aborted) { finishRec(record, "stopped"); return stopped; }
-          const { message } = failureInfo(err, r.generation);
-          finishRec(record, "failed", message);
-          return failed(message);
+          err = await resolveUnconfirmedSignIn(err, r.generation, signal);
+          if (signal.aborted) { finishRec(record, "stopped"); return stopped; }
+          const info = failureInfo(err, r.generation);
+          finishRec(record, "failed", info.message);
+          return failed(info.message, info.signedOut, info.errorCode, info.connectionLost);
         }
       });
       changed();

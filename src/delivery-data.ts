@@ -7,6 +7,23 @@ import { attachmentText, base64, fileUri, fits, fitsFile, notSavedLine, PDF_INLI
   promptAttachments, referencedChips, resourceMimeType, savedLine, sniffImageBytes, sniffImageMimeType, type FolderHost } from "./prompt";
 
 export class AttachmentError extends AgyError {}
+function decodedBase64Bytes(data: string) {
+  if (!data || data.length % 4 === 1) return -1;
+  const pad = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
+  if (pad && data.length % 4 !== 0) return -1;
+  const body = pad ? data.slice(0, -pad) : data;
+  if (!body || /[^A-Za-z0-9+/]/.test(body)) return -1;
+  return Math.floor(data.length * 3 / 4) - pad;
+}
+function previewImageBlock(preview: unknown, total: number) {
+  if (typeof preview !== "string" || !preview) return;
+  const clean = /\s/.test(preview) ? preview.replace(/\s+/g, "") : preview;
+  const bytes = decodedBase64Bytes(clean);
+  if (bytes <= 0 || !fitsFile("image", bytes) || !fits("image", bytes, total)) return;
+  const sniffed = sniffImageMimeType(clean);
+  if (!sniffed) return;
+  return { block: { type: "image", mimeType: sniffed, data: clean }, bytes };
+}
 export async function promptContent(kit: HarnessKit, host: FolderHost, delivery: Delivery, caps: Json,
   cwd: string, signal: AbortSignal, read: ((path: string, cwd: string, signal: AbortSignal) => Promise<Uint8Array>) | undefined,
   conversation?: HarnessConversation, cursor?: string, standalone?: StandaloneTurn["prompt"], model?: string) {
@@ -63,23 +80,54 @@ export async function promptContent(kit: HarnessKit, host: FolderHost, delivery:
         const res = await p;
         sig.throwIfAborted();
         if (!res.ok) throw res.error;
-        const media = res.value;
+        const media = res.value as Awaited<ReturnType<Delivery["agent"]["media"]>> & { preview?: string };
         locations.push(savedLine(att, media.path));
         if (!kind) continue;
-        if (!fitsFile(kind, media.size)) { if (kind === "image") throw new AttachmentError(copy.error.imageTooLarge(name)); continue; }
-        if (!fits(kind, media.size, total)) continue;
-        const uri = fileUri(media.path);
-        if (kind === "image" && media.data) {
-          const sniffed = sniffImageMimeType(media.data);
-          if (sniffed) {
-            blocks.push({ type: "image", mimeType: sniffed, data: media.data });
-            total += media.size;
+        if (kind === "image") {
+          const fileFits = fitsFile("image", media.size);
+          const budgetFits = fileFits && fits("image", media.size, total);
+          if (media.data && budgetFits) {
+            const sniffed = sniffImageMimeType(media.data);
+            if (sniffed) {
+              blocks.push({ type: "image", mimeType: sniffed, data: media.data });
+              total += media.size;
+            }
+            continue;
           }
+          if (!fileFits || !budgetFits || !media.data && !read) {
+            const preview = previewImageBlock(media.preview, total);
+            if (preview) {
+              blocks.push(preview.block);
+              total += preview.bytes;
+              continue;
+            }
+            if (!fileFits) throw new AttachmentError(copy.error.imageTooLarge(name));
+            continue;
+          }
+          if (!read) continue;
+          const bytes = await load(name, s => read(media.path, cwd, s), 30_000);
+          sig.throwIfAborted();
+          if (!fitsFile("image", bytes.length)) throw new AttachmentError(copy.error.attachmentUnreadable(name));
+          if (!fits("image", bytes.length, total)) {
+            const preview = previewImageBlock(media.preview, total);
+            if (preview) {
+              blocks.push(preview.block);
+              total += preview.bytes;
+            }
+            continue;
+          }
+          const resolved = sniffImageBytes(bytes);
+          if (!resolved) continue;
+          blocks.push({ type: "image", mimeType: resolved, data: base64(bytes) });
+          total += bytes.length;
           continue;
         }
+        if (!fitsFile(kind, media.size)) continue;
+        if (!fits(kind, media.size, total)) continue;
+        const uri = fileUri(media.path);
         const bytes = read && (kind !== "pdf" || media.size <= PDF_INLINE_LIMIT) ? await load(name, s => read(media.path, cwd, s), 30_000) : undefined;
         sig.throwIfAborted();
-        if (bytes && !fitsFile(kind, bytes.length)) { if (kind !== "image") continue; throw new AttachmentError(copy.error.attachmentUnreadable(name)); }
+        if (bytes && !fitsFile(kind, bytes.length)) continue;
         if (bytes && !fits(kind, bytes.length, total)) continue;
         if (kind === "pdf") {
           blocks.push(bytes && bytes.byteLength <= PDF_INLINE_LIMIT
@@ -92,9 +140,7 @@ export async function promptContent(kit: HarnessKit, host: FolderHost, delivery:
             if (text === undefined) continue;
             blocks.push({ type: "resource", resource: { uri, mimeType: resourceMimeType(mimeType, media.type), text } });
           } else {
-            const resolved = kind === "image" ? sniffImageBytes(bytes) : mimeType;
-            if (!resolved) continue;
-            blocks.push({ type: kind, mimeType: resolved, data: base64(bytes) });
+            blocks.push({ type: kind, mimeType, data: base64(bytes) });
           }
           total += bytes.length;
         }
@@ -119,7 +165,7 @@ export async function promptContent(kit: HarnessKit, host: FolderHost, delivery:
     const [{ blocks, locations }, chips, prepared, single] = await Promise.all([loadAttachments().catch(failSibling), chipsTask, preparedTask, singleTask]);
     sig.throwIfAborted();
     const prompt = prepared?.text ?? (single && kit.standalonePrompt(delivery.agent, single));
-    return { prepared, blocks, text: prompt ? [chips, prompt, ...locations].filter(Boolean).join("\n\n") : prompt };
+    return { prepared, blocks, text: prompt ? [prompt, chips, ...locations].filter(Boolean).join("\n\n") : prompt };
   } catch (err) {
     local.abort(err);
     preparedRef?.restore();

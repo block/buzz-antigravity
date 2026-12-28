@@ -10,7 +10,7 @@ export type PlanEntry = { status: string; content: string };
 type Author = { author?: string; authorPubkey?: string };
 type Timed = { at?: number };
 export type ToolStep = Timed & {
-  kind: "tool"; id: string; name: string; status: string; toolKind?: string;
+  kind: "tool"; id: string; occ?: number; name: string; status: string; toolKind?: string;
   input?: string; result?: string; outputCut?: true; paths?: string[]; diffs?: Diff[];
   subagent?: true; swarm?: true; swarmTool?: SwarmTool; mcp?: true; messageTool?: true; completedAt?: number;
 };
@@ -74,7 +74,7 @@ export type ProviderSnapshot = {
   readiness: "checking" | "ready" | "attention"; attentionLabel?: string; attentionDescription?: string; blocking?: boolean;
   version?: string; failure?: string; output?: readonly string[]; update?: ProviderUpdateSnapshot;
 };
-export type AccountView = Snapshot<AccountSnapshot> & { setAuth(patch: Partial<Auth>): void; signIn(): void; cancel(): void; signOut(): void; refresh(): void };
+export type AccountView = Snapshot<AccountSnapshot> & { setAuth(patch: Partial<Auth>): void; signIn(): void; cancel(): void; signOut(): void; refresh(): void; refreshIfStale?(agyVersion?: string): void };
 export type ReadinessView = Snapshot<ProviderSnapshot> & { check(): Promise<void>; install(): Promise<void>; cancel(): Promise<void>; checkUpdate?(): Promise<void>; update?(): Promise<void> };
 type Controls = NonNullable<AgentType["sessionControls"]>;
 export type SessionPlace = Parameters<Controls["state"]>[1];

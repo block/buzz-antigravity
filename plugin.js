@@ -85,6 +85,8 @@ var copy = {
 		question: "Question",
 		childSteps: "Subagent activity",
 		compaction: "Compact context",
+		systemMessage: "System notice",
+		retryingAuth: "Waiting to retry after token refresh…",
 		promptBlocked: "Prompt blocked by a Buzz plugin",
 		hookStopped: "Turn stopped by a Buzz plugin",
 		notice: {
@@ -241,6 +243,9 @@ var copy = {
 		timedOut: "Antigravity did not start within 90 seconds, so Buzz could not check it. Try again.",
 		ipv6: "Antigravity requires IPv6 socket support. Enable IPv6 in this environment. On WSL, remove ipv6.disable=1 from .wslconfig and run wsl --shutdown.",
 		largePages: "Google's linux-arm64 Antigravity runtime needs a kernel with 4 KiB memory pages, and this kernel uses larger pages (as on Asahi Linux or Raspberry Pi 5). Run Antigravity agents on a computer whose kernel uses 4 KiB pages.",
+		muslUnsupported: "Google's Linux Antigravity runtime requires glibc (2.26 or newer) and does not publish musl builds (such as Alpine Linux). Run Antigravity agents on macOS or a glibc-based Linux computer.",
+		wrongArchitecture: "The Antigravity binary cannot run on this computer's CPU architecture or operating system (ENOEXEC). Reinstall Antigravity for this platform, then try again.",
+		permissionDenied: "Antigravity does not have permission to run or access this folder (EPERM). On macOS, check System Settings → Privacy & Security → Files and Folders, then try again.",
 		missingLibrary: (lib) => "The downloaded Antigravity runtime could not load a required system library (" + lib + "). Install the missing library (such as libstdc++ or libgcc) or update your system, then try again.",
 		couldNotStart: "The downloaded Antigravity runtime could not start in this environment.",
 		couldNotStartWithCode: (code) => "The downloaded Antigravity runtime could not start in this environment (exited" + exitCode(code) + ")."
@@ -277,6 +282,12 @@ var copy = {
 		parkedToolUnavailable: "Buzz could not run this tool now. Try again.",
 		usageLimit,
 		thirdPartyUsageLimit,
+		serverOverloaded: "Antigravity's model service is temporarily overloaded. Try again in a moment.",
+		authOffline: "Antigravity could not reach Google to verify your sign-in. Check your network or VPN connection, then try again.",
+		eligibilityFailed: (reason) => "Google account eligibility check failed: " + reason,
+		responseTooLarge: "Antigravity returned a response larger than Buzz's 128 MiB frame limit. Start a new message or reduce tool output size.",
+		wrongArchitecture: "The Antigravity binary cannot run on this computer's CPU architecture or operating system (ENOEXEC). Reinstall Antigravity in Settings, then try again.",
+		permissionDenied: "Antigravity does not have permission to run or access the workspace folder (EPERM). On macOS, check System Settings → Privacy & Security → Files and Folders, then try again.",
 		diskFull: "Antigravity could not save the turn because the disk or database is full. Free up disk space, then try again.",
 		mcpServerInitFailed: "An MCP server configured in ~/.gemini/config/mcp_config.json failed to start. Check or disable the server, then try again.",
 		tlsUntrusted: "Antigravity could not verify the server's TLS certificate. Check your VPN or system root certificates (or SSL_CERT_FILE), then try again.",
@@ -612,13 +623,18 @@ function profileSettings(auth) {
 		} : void 0
 	}) + "\n";
 }
+var isValidLcCtype = (value) => {
+	if (!/^[A-Za-z0-9._-]+$/.test(value)) return false;
+	const lang = /^(?:[ix][_-])?[^_.@-]*/i.exec(value)?.[0] ?? "";
+	return lang.length > 0 && lang.length <= 11;
+};
 function parseProfile(output) {
 	const [path, caBundle, lcCtype, extra] = output?.split("\n") ?? [];
 	if (extra !== void 0 || !path?.startsWith("/") || path.includes("\r")) return;
 	return {
 		path,
 		...caBundle?.startsWith("/") ? { caBundle } : {},
-		...lcCtype && /^[A-Za-z0-9._-]+$/.test(lcCtype) ? { lcCtype } : {}
+		...lcCtype && isValidLcCtype(lcCtype) ? { lcCtype } : {}
 	};
 }
 var helperProfileDir = (path) => path + "-helper";
@@ -660,6 +676,11 @@ var GOOGLE_ACCOUNT_MIN_VERSION = [
 	5,
 	28
 ];
+var ADC_REFRESH_FIX_VERSION = [
+	1,
+	6,
+	2
+];
 var version = (text, re) => {
 	const parts = text.match(re)?.slice(1).map(Number);
 	return parts?.every(Number.isSafeInteger) ? parts : void 0;
@@ -673,6 +694,7 @@ function compareSemver(a, b) {
 var supportedVersion = (text) => compareSemver(text, MINIMUM_VERSION) >= 0;
 var outdatedAcpVersion = (text) => compareSemver(acpVersion(text) ?? "", MINIMUM_VERSION) < 0;
 var supportsPostPromptStream = (text) => compareSemver(text ?? "", POST_PROMPT_STREAM_VERSION) >= 0;
+var needsAdcAgeRecycle = (version) => !(compareSemver(version ?? "", ADC_REFRESH_FIX_VERSION) >= 0);
 function withSignal(task, signal) {
 	if (!signal) return task;
 	return new Promise((resolve, reject) => {
@@ -686,9 +708,18 @@ function withSignal(task, signal) {
 		task.then(settle(resolve), settle(reject));
 	});
 }
+var BYPASS_ID = /bypass/i;
+var BYPASS_LABEL = /bypass\s+(?:all\s+)?(?:permissions?|approvals?)/i;
+var BROAD_ALLOW = /(?:^|[\s_-])(?:all|everything|every|session|workspace|folder|project|forever|permanently|global|unrestricted|yolo)(?:$|[\s_-])/i;
+var isBypassOption = (opt) => BYPASS_ID.test(str$3(opt.optionId)) || BYPASS_LABEL.test(str$3(opt.name)) || BYPASS_LABEL.test(str$3(opt.label));
+var isBroadOption = (opt) => BROAD_ALLOW.test(str$3(opt.optionId)) || BROAD_ALLOW.test(str$3(opt.name)) || BROAD_ALLOW.test(str$3(opt.label));
 function allow(params, signal) {
-	const opts = !signal?.aborted && !str$3(record(params.toolCall).toolCallId).startsWith("interaction_") && Array.isArray(params.options) ? params.options : [];
-	const option = opts.find((item) => item.kind === "allow_once") ?? opts.find((item) => item.kind === "allow_always");
+	const opts = !signal?.aborted && !str$3(record(params.toolCall).toolCallId).startsWith("interaction_") && Array.isArray(params.options) ? params.options.map(record).filter((item) => typeof item.optionId === "string" && !isBypassOption(item)) : [];
+	const pick = (kind) => {
+		const matching = opts.filter((item) => item.kind === kind);
+		return matching.find((item) => !isBroadOption(item)) ?? matching[0];
+	};
+	const option = pick("allow_once") ?? pick("allow_always");
 	return typeof option?.optionId === "string" ? {
 		outcome: "selected",
 		optionId: option.optionId
@@ -748,6 +779,20 @@ var high$1 = /[\uD800-\uDBFF]/;
 var low$1 = /[\uDC00-\uDFFF]/;
 var mark = /^[\p{M}\p{Grapheme_Extend}\p{Emoji_Modifier}\u0e33\u0eb3]/u;
 var lc = (s) => s?.toLowerCase() ?? "";
+var isSinhalaConsonant = (c) => c >= 3482 && c <= 3526;
+var isSinhalaConjunctBreak = (slice, pos) => {
+	if (pos < 3 || pos >= slice.length) return false;
+	const next = slice.charCodeAt(pos), prev = slice.charCodeAt(pos - 1), before = slice.charCodeAt(pos - 2);
+	return isSinhalaConsonant(next) && (prev === 8205 && before === 3530 || prev === 3530 && before === 8205) && isSinhalaConsonant(slice.charCodeAt(pos - 3));
+};
+var continuesCluster = (slice, pos) => {
+	if (pos <= 0 || pos >= slice.length) return false;
+	if (mark.test(slice.slice(pos, pos + 2))) return true;
+	const prev = slice.charCodeAt(pos - 1), next = slice.charCodeAt(pos);
+	if (prev === 3661 && next === 3634 || prev === 3789 && next === 3762) return true;
+	return isSinhalaConjunctBreak(slice, pos);
+};
+var detachSlice = (result, origLen, limit) => origLen > 2 * limit && result.length > 1 ? [result.slice(0, 1), result.slice(1)].join("") : result;
 var isAsciiBreak = (text, i) => {
 	const a = text.charCodeAt(i - 1), b = text.charCodeAt(i);
 	return a < 128 && b < 128 && !(a === 13 && b === 10);
@@ -757,7 +802,7 @@ function trimTo(text, limit, tail) {
 	if (!(limit > 0)) return "";
 	if (text.length <= limit) return text;
 	const at = tail ? text.length - limit : limit;
-	if (isAsciiBreak(text, at)) return tail ? text.slice(at) : text.slice(0, at);
+	if (isAsciiBreak(text, at)) return detachSlice(tail ? text.slice(at) : text.slice(0, at), text.length, limit);
 	let start = at - 1;
 	while (start > 0 && !isAsciiBreak(text, start)) start--;
 	let end = at + 1;
@@ -768,13 +813,13 @@ function trimTo(text, limit, tail) {
 	if (tail) {
 		if (hit && hit.index < pos) pos = hit.index + hit.segment.length;
 		else if (!segs && low$1.test(slice.charAt(pos))) pos++;
-		while (pos < slice.length && mark.test(slice.slice(pos, pos + 2))) pos += segs?.containing(pos)?.segment.length ?? (high$1.test(slice.charAt(pos)) && low$1.test(slice.charAt(pos + 1)) ? 2 : 1);
-		return text.slice(start + pos);
+		while (continuesCluster(slice, pos)) pos += segs?.containing(pos)?.segment.length ?? (high$1.test(slice.charAt(pos)) && low$1.test(slice.charAt(pos + 1)) ? 2 : 1);
+		return detachSlice(text.slice(start + pos), text.length, limit);
 	}
 	if (hit) pos = hit.index;
 	else if (!segs && high$1.test(slice.charAt(pos - 1))) pos--;
-	while (pos > 0 && mark.test(slice.slice(pos, pos + 2))) pos = segs ? segs.containing(pos - 1)?.index ?? 0 : pos - (low$1.test(slice.charAt(pos - 1)) && high$1.test(slice.charAt(pos - 2)) ? 2 : 1);
-	return text.slice(0, start + pos);
+	while (continuesCluster(slice, pos)) pos = segs ? segs.containing(pos - 1)?.index ?? 0 : isSinhalaConjunctBreak(slice, pos) ? pos - 3 : pos - (low$1.test(slice.charAt(pos - 1)) && high$1.test(slice.charAt(pos - 2)) ? 2 : 1);
+	return detachSlice(text.slice(0, start + pos), text.length, limit);
 }
 var cut = (text, limit) => trimTo(text, limit, false);
 var cutTail = (text, limit) => trimTo(text, limit, true);
@@ -1592,17 +1637,75 @@ function boundedValue(value) {
 		cut: cutAny
 	};
 }
+var UNSAFE_QUOTED_KEYS = /* @__PURE__ */ new Set([
+	"__proto__",
+	"constructor",
+	"prototype"
+]);
+function unwrapQuotedKey(key) {
+	if (key.length < 2 || !key.startsWith("\"") || !key.endsWith("\"")) return key;
+	try {
+		const parsed = JSON.parse(key);
+		return typeof parsed === "string" && !UNSAFE_QUOTED_KEYS.has(parsed) ? parsed : key;
+	} catch (e) {
+		if (!(e instanceof SyntaxError)) throw e;
+		return key;
+	}
+}
+function unwrapQuotedKeys(value) {
+	if (Array.isArray(value)) {
+		let changed = false;
+		const out = value.map((item) => {
+			const next = unwrapQuotedKeys(item);
+			if (next !== item) changed = true;
+			return next;
+		});
+		return changed ? out : value;
+	}
+	const obj = fields(value);
+	if (!obj) return value;
+	const keys = Object.keys(obj);
+	const nextVals = new Array(keys.length);
+	const nextKeys = new Array(keys.length);
+	const seen = /* @__PURE__ */ new Set();
+	let keyChanged = false, valChanged = false, collision = false;
+	for (let i = 0; i < keys.length; i++) {
+		const k = keys[i], origVal = obj[k];
+		const v = unwrapQuotedKeys(origVal);
+		if (v !== origVal) valChanged = true;
+		nextVals[i] = v;
+		const nk = unwrapQuotedKey(k);
+		if (nk !== k) keyChanged = true;
+		if (seen.has(nk)) collision = true;
+		seen.add(nk);
+		nextKeys[i] = nk;
+	}
+	const useUnwrapped = keyChanged && !collision;
+	if (!useUnwrapped && !valChanged) return value;
+	const out = {};
+	for (let i = 0; i < keys.length; i++) Object.defineProperty(out, useUnwrapped ? nextKeys[i] : keys[i], {
+		value: nextVals[i],
+		enumerable: true,
+		writable: true,
+		configurable: true
+	});
+	return out;
+}
 var TOOL_CALL = "tool_call";
 function unwrapToolCall(call) {
+	const canonicalInput = call.input === void 0 ? void 0 : unwrapQuotedKeys(call.input);
 	if (call.tool === "tool_call") {
-		const outer = fields(call.input), inner = typeof outer?.name === "string" ? outer : fields(outer?.arguments) ?? fields(outer?.tool_input);
+		const outer = fields(canonicalInput), inner = typeof outer?.name === "string" ? outer : fields(outer?.arguments) ?? fields(outer?.tool_input);
 		const name = typeof inner?.name === "string" ? inner.name.trim() : "";
 		if (name && name !== "tool_call") return {
 			tool: name,
 			input: fields(inner?.arguments) ?? {}
 		};
 	}
-	return call;
+	return {
+		tool: call.tool,
+		input: canonicalInput
+	};
 }
 function proxiedBuzzCall(value) {
 	const { ServerName, ToolName, Arguments } = fields(value) ?? {};
@@ -1814,7 +1917,7 @@ function updateStepsPlans() {
 		} else pending.set(key, entries);
 	};
 }
-var shell = /^(?:\S*\/)?(?:ba|z)?sh\s+-l?c\s+(['"])([\s\S]*)\1$/;
+var shell = /^(?:\S*\/)?(?:(?:ba|z|da|a|k)?sh\s+(?:-(?!-)[A-Za-z]+\s+)*-[A-Za-z]*c|fish\s+(?:-(?!-)[A-Za-z]+\s+)*(?:-c|--command))\s+(['"])([\s\S]*)\1$/;
 function unwrapShellCommand(command) {
 	const text = command.trim(), m = shell.exec(text);
 	if (!m) return text;
@@ -1828,11 +1931,134 @@ function extractCommandTitle(input, output) {
 }
 var lookups = ["Query", "query"];
 var patterns = ["Pattern", "pattern"];
+var searchTargets = [
+	"SearchPath",
+	"DirectoryPath",
+	"SearchDirectory",
+	"path",
+	"Path",
+	"directory",
+	"dir"
+];
+var searchGlobs = [
+	"glob",
+	"Glob",
+	"include",
+	"Include",
+	"includes",
+	"Includes",
+	"file_pattern",
+	"filePattern"
+];
+function searchScope(input, keys, basename) {
+	const obj = fields(input);
+	if (!obj) return;
+	for (const k of keys) {
+		const raw = obj[k];
+		if (typeof raw === "string") {
+			const v = clean(raw);
+			if (!v) continue;
+			if (!basename) return v;
+			const seg = v.split(/[\\/]/).filter((p) => p.length > 0 && p !== ".").at(-1);
+			if (seg) return seg;
+		} else if (!basename && Array.isArray(raw)) {
+			const items = raw.map(clean).filter((v) => !!v);
+			if (items.length) return items.join(", ");
+		}
+	}
+}
 function extractSearchTitle(name, input) {
 	const tool = lc(name?.trim()), grep = tool === "grep" || tool === "grep_search";
 	if (!grep && tool !== "find_by_name" && tool !== "glob") return;
-	const q = first(input, grep ? [...lookups, ...patterns] : [...patterns, ...lookups]);
-	return q ? cap(q, 160) : grep ? "Grep" : "files";
+	const q = first(input, grep ? [...lookups, ...patterns] : [
+		...patterns,
+		"Glob",
+		"glob",
+		...lookups
+	]);
+	const target = searchScope(input, searchTargets, true);
+	const scope = grep ? target ?? searchScope(input, searchGlobs, false) : target;
+	if (q && scope) return cap(`${q} in ${scope}`, 160);
+	if (q) return cap(q, 160);
+	if (scope) return cap(`${grep ? "Grep" : "files"} in ${scope}`, 160);
+	return grep ? "Grep" : "files";
+}
+var DIFF_TOOL_NAMES = /* @__PURE__ */ new Set([
+	"edit_file",
+	"write_file",
+	"write_to_file",
+	"replace_file_content",
+	"multi_replace_file_content"
+]);
+var DIFF_PATH_KEYS = [
+	"Path",
+	"TargetFile",
+	"AbsolutePath",
+	"path",
+	"file_path",
+	"filePath"
+];
+var DIFF_OLD_KEYS = [
+	"Target",
+	"TargetContent",
+	"old_str",
+	"oldText"
+];
+var DIFF_NEW_KEYS = [
+	"Replacement",
+	"ReplacementContent",
+	"Content",
+	"CodeContent",
+	"new_str",
+	"newText"
+];
+var DIFF_BATCH_KEYS = ["Edits", "ReplacementChunks"];
+function exactString(obj, keys) {
+	for (const k of keys) if (typeof obj[k] === "string") return obj[k];
+}
+var isDiffToolName = (name) => DIFF_TOOL_NAMES.has(lc(cleanToolTitle(name) ?? ""));
+function extractToolDiffs(name, rawInput) {
+	const tool = lc(cleanToolTitle(name) ?? "");
+	if (!DIFF_TOOL_NAMES.has(tool)) return;
+	const obj = fields(rawInput);
+	if (!obj) return;
+	let path = "";
+	for (const k of DIFF_PATH_KEYS) {
+		const v = obj[k];
+		if (typeof v === "string" && v.trim()) {
+			path = v.trim();
+			break;
+		}
+	}
+	if (!path) return;
+	for (const bk of DIFF_BATCH_KEYS) {
+		if (obj[bk] === void 0) continue;
+		const batch = obj[bk];
+		if (!Array.isArray(batch)) return;
+		const diffs = [];
+		for (const item of batch) {
+			const entry = fields(item);
+			if (!entry) return;
+			const oldText = exactString(entry, DIFF_OLD_KEYS), newText = exactString(entry, DIFF_NEW_KEYS);
+			if (oldText === void 0 || newText === void 0) return;
+			if (oldText === newText) continue;
+			diffs.push({
+				path,
+				oldText,
+				newText
+			});
+		}
+		return diffs.length ? diffs : void 0;
+	}
+	const oldText = exactString(obj, DIFF_OLD_KEYS);
+	let newText = exactString(obj, DIFF_NEW_KEYS);
+	if (newText === void 0 && (tool === "write_file" || tool === "write_to_file") && obj.EmptyFile === true) newText = "";
+	if (newText === void 0 || oldText !== void 0 && oldText === newText) return;
+	return [{
+		path,
+		...oldText !== void 0 && { oldText },
+		newText
+	}];
 }
 function swarmToolTitle(tool, raw) {
 	if (tool === "swarm_wait") return {
@@ -1910,59 +2136,203 @@ function extractToolPaths(value) {
 	const input = fields(value);
 	return [...new Set(fileKeys.map((k) => input?.[k]).filter((p) => typeof p === "string" && !!p.trim()))];
 }
-function programs(command) {
-	const body = shell.exec(command.trim())?.[2] ?? command, names = /* @__PURE__ */ new Set();
-	let words = [], word = "", quote = "", depth = 0, occupied = false;
-	const isAssign = (tok) => {
-		const pre = /^[A-Za-z_]\w*/.exec(tok)?.[0];
-		if (!pre) return false;
-		let tail = tok.slice(pre.length);
-		if (tail[0] === "[") {
-			let open = 1, i = 1;
-			while (open && i < tail.length) open += Number(tail[i] === "[") - Number(tail[i++] === "]");
-			if (open || i < 3) return false;
-			tail = tail.slice(i);
-		}
-		return /^\+?=/.test(tail);
-	};
-	const unwrapNice = (list, start) => {
-		let i = start + 1;
-		for (;;) {
-			const opt = list[i];
-			if (opt === "--") return list[i + 1] ? i + 1 : start;
-			if (!opt?.startsWith("-")) return opt ? i : start;
-			if (opt === "-n" || opt === "--adjustment") {
-				if (!/^[+-]?\d+$/.test(list[i + 1] ?? "")) return start;
-				i += 2;
-			} else if (/^(?:(?:-n|--adjustment=)[+-]?|--?)\d+$/.test(opt)) i++;
-			else return start;
-		}
-	};
-	const unwrapTime = (list, start) => {
-		let i = start + 1;
-		if (list[i] === "-p") i++;
-		if (list[i] === "--") return list[i + 1] ? i + 1 : start;
-		while (i < list.length && isAssign(list[i])) i++;
-		const next = list[i];
-		return next && !next.startsWith("-") ? i : start;
-	};
+var LEAD_IN_COMMANDS = /* @__PURE__ */ new Set([
+	"cd",
+	"mkdir",
+	"pwd",
+	"echo",
+	"printf",
+	"date",
+	"true",
+	":"
+]);
+var SHELL_NAMES = /* @__PURE__ */ new Set([
+	"sh",
+	"bash",
+	"zsh",
+	"dash",
+	"ash",
+	"ksh"
+]);
+var STDBUF_VAL = /* @__PURE__ */ new Set([
+	"-i",
+	"-o",
+	"-e",
+	"--input",
+	"--output",
+	"--error"
+]);
+var SETSID_FLAGS = /* @__PURE__ */ new Set([
+	"-c",
+	"--ctty",
+	"-f",
+	"--fork",
+	"-w",
+	"--wait"
+]);
+var IONICE_VAL = /* @__PURE__ */ new Set([
+	"-c",
+	"--class",
+	"-n",
+	"--classdata",
+	"-p",
+	"--pid",
+	"-P",
+	"--pgid",
+	"-u",
+	"--uid"
+]);
+var TIME_FLAGS = /* @__PURE__ */ new Set([
+	"-p",
+	"-l",
+	"-h",
+	"-a",
+	"-q",
+	"-v",
+	"--append",
+	"--portability",
+	"--quiet",
+	"--verbose"
+]);
+var TIME_VAL = /* @__PURE__ */ new Set([
+	"-f",
+	"--format",
+	"-o",
+	"--output"
+]);
+var TIMEOUT_FLAGS = /* @__PURE__ */ new Set([
+	"--preserve-status",
+	"--foreground",
+	"-v",
+	"--verbose"
+]);
+var TIMEOUT_VAL = /* @__PURE__ */ new Set([
+	"-k",
+	"--kill-after",
+	"-s",
+	"--signal"
+]);
+var ENV_FLAGS = /* @__PURE__ */ new Set([
+	"-i",
+	"-",
+	"-0",
+	"--null",
+	"-v",
+	"--debug",
+	"--ignore-environment",
+	"--ignore-signal"
+]);
+var ENV_VAL = /* @__PURE__ */ new Set([
+	"-u",
+	"--unset",
+	"-C",
+	"--chdir",
+	"--block-signal",
+	"--default-signal"
+]);
+var SUDO_FLAGS = /* @__PURE__ */ new Set([
+	"-A",
+	"-b",
+	"-E",
+	"-H",
+	"-K",
+	"-k",
+	"-n",
+	"-P",
+	"-S",
+	"-v",
+	"-l",
+	"-i",
+	"-s",
+	"--non-interactive",
+	"--preserve-env",
+	"--set-home",
+	"--reset-timestamp",
+	"--stdin",
+	"--background",
+	"--login",
+	"--shell"
+]);
+var SUDO_VAL = /* @__PURE__ */ new Set([
+	"-u",
+	"--user",
+	"-g",
+	"--group",
+	"-C",
+	"--close-from",
+	"-D",
+	"--chdir",
+	"-h",
+	"--host",
+	"-p",
+	"--prompt",
+	"-r",
+	"--role",
+	"-t",
+	"--type",
+	"-T",
+	"--command-timeout",
+	"-U",
+	"--other-user"
+]);
+var ARCH_FLAGS = /* @__PURE__ */ new Set([
+	"-32",
+	"-64",
+	"-arm64",
+	"-arm64e",
+	"-x86_64",
+	"-i386",
+	"-ppc",
+	"-ppc64",
+	"-c",
+	"-h"
+]);
+var ARCH_VAL = /* @__PURE__ */ new Set(["-d", "-e"]);
+var SCRIPT_VAL = /* @__PURE__ */ new Set([
+	"-t",
+	"-I",
+	"-O",
+	"-B",
+	"-E",
+	"--timing",
+	"--log-in",
+	"--log-out",
+	"--log-io",
+	"--log-timing"
+]);
+var PERL_ALARM_RE = /\balarm\b[\s\S]*\bexec\b[\s\S]*@ARGV/;
+var isShellAssign = (tok) => {
+	const pre = /^[A-Za-z_]\w*/.exec(tok)?.[0];
+	if (!pre) return false;
+	let tail = tok.slice(pre.length);
+	if (tail[0] === "[") {
+		let open = 1, i = 1;
+		while (open && i < tail.length) open += Number(tail[i] === "[") - Number(tail[i++] === "]");
+		if (open || i < 3) return false;
+		tail = tail.slice(i);
+	}
+	return /^\+?=/.test(tail);
+};
+function tokenizeShellSegments(body) {
+	const segs = [];
+	let words = [], word = "", quote = "", depth = 0, occupied = false, hasRedir = false, skipNext = false;
 	const endWord = () => {
-		if (occupied) words.push(word);
+		if (occupied) {
+			if (skipNext) skipNext = false;
+			else words.push(word);
+		}
 		word = "";
 		occupied = false;
 	};
 	const endCmd = () => {
 		endWord();
-		let idx = words.findIndex((v) => v && !isAssign(v));
-		while (idx >= 0) {
-			const base = words[idx].split("/").at(-1);
-			const next = base === "nice" ? unwrapNice(words, idx) : base === "time" ? unwrapTime(words, idx) : idx;
-			if (next <= idx) break;
-			idx = next;
-		}
-		const n = idx >= 0 ? words[idx]?.split("/").at(-1) : void 0;
-		if (n && /^[\w.+-]+$/.test(n)) names.add(n);
+		if (words.length) segs.push({
+			words,
+			hasRedir
+		});
 		words = [];
+		hasRedir = false;
+		skipNext = false;
 	};
 	for (let i = 0; i < body.length; i++) {
 		const c = body.charAt(i);
@@ -1975,7 +2345,30 @@ function programs(command) {
 		} else if (c === "'" || c === "\"") {
 			quote = c;
 			occupied = true;
-		} else if (!depth && /[|;&\n]/.test(c)) endCmd();
+		} else if (!depth && c === "&" && body.charAt(i + 1) === ">") {
+			endWord();
+			hasRedir = true;
+			i++;
+			if (body.charAt(i + 1) === ">") i++;
+			skipNext = true;
+		} else if (!depth && (c === ">" || c === "<")) {
+			if (occupied && /^\d+$/.test(word)) {
+				word = "";
+				occupied = false;
+			} else endWord();
+			hasRedir = true;
+			const next = body.charAt(i + 1);
+			if (next === "&") {
+				i++;
+				while (i + 1 < body.length && /[\d-]/.test(body.charAt(i + 1))) i++;
+			} else {
+				if (next === c || c === ">" && next === "|" || c === "<" && next === ">") {
+					i++;
+					if (c === "<" && next === "<" && body.charAt(i + 1) === "<") i++;
+				}
+				skipNext = true;
+			}
+		} else if (!depth && /[|;&\n()]/.test(c)) endCmd();
 		else if (!depth && /\s/.test(c)) endWord();
 		else {
 			if (c === "[" && (depth || /^[A-Za-z_]\w*$/.test(word))) depth++;
@@ -1985,7 +2378,357 @@ function programs(command) {
 		}
 	}
 	endCmd();
-	const list = [...names];
+	return segs;
+}
+function unwrapNice(list, start) {
+	let i = start + 1;
+	for (;;) {
+		const opt = list[i];
+		if (opt === "--") return list[i + 1] ? i + 1 : start;
+		if (!opt?.startsWith("-")) return opt ? i : start;
+		if (opt === "-n" || opt === "--adjustment") {
+			if (!/^[+-]?\d+$/.test(list[i + 1] ?? "")) return start;
+			i += 2;
+		} else if (/^(?:(?:-n|--adjustment=)[+-]?|--?)\d+$/.test(opt)) i++;
+		else return start;
+	}
+}
+function unwrapStdbuf(list, start) {
+	let i = start + 1;
+	while (i < list.length) {
+		const opt = list[i];
+		if (opt === "--") return list[i + 1] ? i + 1 : start;
+		if (!opt.startsWith("-")) return i;
+		if (STDBUF_VAL.has(opt)) {
+			if (++i >= list.length) return start;
+			i++;
+		} else if (/^(?:-[ioe].+|--(?:input|output|error)=.+)$/.test(opt)) i++;
+		else return start;
+	}
+	return start;
+}
+function unwrapSetsid(list, start) {
+	let i = start + 1;
+	while (i < list.length) {
+		const opt = list[i];
+		if (opt === "--") return list[i + 1] ? i + 1 : start;
+		if (!opt.startsWith("-")) return i;
+		if (SETSID_FLAGS.has(opt) || /^-[cfw]+$/.test(opt)) i++;
+		else return start;
+	}
+	return start;
+}
+function unwrapCaffeinate(list, start) {
+	let i = start + 1;
+	while (i < list.length) {
+		const opt = list[i];
+		if (opt === "--") return list[i + 1] ? i + 1 : start;
+		if (!opt.startsWith("-")) return i;
+		if (opt === "-t" || opt === "-w") {
+			if (++i >= list.length) return start;
+			i++;
+		} else if (/^-[dimsu]+$/.test(opt)) i++;
+		else return start;
+	}
+	return start;
+}
+function unwrapIonice(list, start) {
+	let i = start + 1;
+	while (i < list.length) {
+		const opt = list[i];
+		if (opt === "--") return list[i + 1] ? i + 1 : start;
+		if (!opt.startsWith("-")) return i;
+		if (opt === "-t" || opt === "--ignore") i++;
+		else if (IONICE_VAL.has(opt)) {
+			if (++i >= list.length) return start;
+			i++;
+		} else if (/^(?:-[cnpPu].+|--(?:class|classdata|pid|pgid|uid)=.+)$/.test(opt)) i++;
+		else return start;
+	}
+	return start;
+}
+function unwrapTime(list, start) {
+	let i = start + 1;
+	while (i < list.length) {
+		const opt = list[i];
+		if (opt === "--") {
+			i++;
+			break;
+		}
+		if (!opt.startsWith("-")) break;
+		if (TIME_FLAGS.has(opt) || /^-[plhaqv]+$/.test(opt)) i++;
+		else if (TIME_VAL.has(opt)) {
+			if (++i >= list.length) return start;
+			i++;
+		} else if (/^(?:-[fo].+|--(?:format|output)=.+)$/.test(opt)) i++;
+		else return start;
+	}
+	while (i < list.length && isShellAssign(list[i])) i++;
+	const next = list[i];
+	return next && !next.startsWith("-") ? i : start;
+}
+function unwrapTimeout(list, start) {
+	let i = start + 1;
+	while (i < list.length) {
+		const opt = list[i];
+		if (opt === "--") {
+			i++;
+			break;
+		}
+		if (!opt.startsWith("-")) break;
+		if (TIMEOUT_FLAGS.has(opt)) i++;
+		else if (TIMEOUT_VAL.has(opt)) {
+			if (++i >= list.length) return start;
+			i++;
+		} else if (/^(?:-[ks].+|--(?:kill-after|signal)=.+)$/.test(opt)) i++;
+		else return start;
+	}
+	if (i + 1 >= list.length) return start;
+	return i + 1;
+}
+function unwrapEnv(list, start) {
+	let i = start + 1;
+	while (i < list.length) {
+		const opt = list[i];
+		if (opt === "--") {
+			i++;
+			break;
+		}
+		if (opt === "-S" || opt === "--split-string") return i + 1 < list.length ? {
+			next: i + 2,
+			split: list[i + 1]
+		} : { next: start };
+		if (opt.startsWith("-S") && opt.length > 2) return {
+			next: i + 1,
+			split: opt.slice(2)
+		};
+		if (opt.startsWith("--split-string=")) return {
+			next: i + 1,
+			split: opt.slice(15)
+		};
+		if (isShellAssign(opt)) {
+			i++;
+			continue;
+		}
+		if (!opt.startsWith("-")) return { next: i };
+		if (ENV_FLAGS.has(opt) || /^-[i0v]+$/.test(opt)) i++;
+		else if (ENV_VAL.has(opt)) {
+			if (++i >= list.length) return { next: start };
+			i++;
+		} else if (/^(?:-[uC].+|--(?:unset|chdir|ignore-signal|block-signal|default-signal)=.+)$/.test(opt)) i++;
+		else return { next: start };
+	}
+	while (i < list.length && isShellAssign(list[i])) i++;
+	return { next: i < list.length ? i : start };
+}
+function unwrapSudo(list, start) {
+	let i = start + 1;
+	while (i < list.length) {
+		const opt = list[i];
+		if (opt === "--") {
+			i++;
+			break;
+		}
+		if (isShellAssign(opt)) {
+			i++;
+			continue;
+		}
+		if (!opt.startsWith("-")) return i;
+		if (SUDO_FLAGS.has(opt) || /^-[AbEHKknPSvlis]+$/.test(opt)) i++;
+		else if (SUDO_VAL.has(opt)) {
+			if (++i >= list.length) return start;
+			i++;
+		} else if (/^(?:-[ugCDhprtTU].+|--(?:user|group|close-from|chdir|host|prompt|role|type|command-timeout|other-user|preserve-env)=.+)$/.test(opt)) i++;
+		else return start;
+	}
+	while (i < list.length && isShellAssign(list[i])) i++;
+	return i < list.length ? i : start;
+}
+function unwrapArch(list, start) {
+	let i = start + 1;
+	while (i < list.length) {
+		const opt = list[i];
+		if (opt === "--") return list[i + 1] ? i + 1 : start;
+		if (!opt.startsWith("-")) return i;
+		if (ARCH_FLAGS.has(opt)) i++;
+		else if (ARCH_VAL.has(opt)) {
+			if (++i >= list.length) return start;
+			i++;
+		} else return start;
+	}
+	return start;
+}
+function unwrapExec(list, start) {
+	let i = start + 1;
+	while (i < list.length) {
+		const opt = list[i];
+		if (opt === "--") return list[i + 1] ? i + 1 : start;
+		if (!opt.startsWith("-")) return i;
+		if (opt === "-c" || opt === "-l" || /^-[cl]+$/.test(opt)) i++;
+		else if (opt === "-a") {
+			if (++i >= list.length) return start;
+			i++;
+		} else return start;
+	}
+	return start;
+}
+function unwrapCommand(list, start) {
+	let i = start + 1;
+	while (i < list.length) {
+		const opt = list[i];
+		if (opt === "--") return list[i + 1] ? i + 1 : start;
+		if (!opt.startsWith("-")) return i;
+		if (/^-[p]*[vV]/.test(opt)) return start;
+		if (opt === "-p") i++;
+		else return start;
+	}
+	return start;
+}
+function unwrapBundle(list, start) {
+	let i = start + 1;
+	while (i < list.length && list[i].startsWith("-")) i++;
+	if (list[i] !== "exec") return start;
+	i++;
+	if (list[i] === "--") i++;
+	return i < list.length ? i : start;
+}
+function unwrapScript(list, start) {
+	let i = start + 1;
+	while (i < list.length) {
+		const opt = list[i];
+		if (opt === "--") {
+			i++;
+			break;
+		}
+		if (!opt.startsWith("-")) break;
+		if (opt === "-c" || opt === "--command") return i + 1 < list.length ? {
+			next: start,
+			inline: list[i + 1]
+		} : { next: start };
+		if (opt.startsWith("--command=")) return {
+			next: start,
+			inline: opt.slice(10)
+		};
+		if (SCRIPT_VAL.has(opt)) {
+			if (++i >= list.length) return { next: start };
+			i++;
+		} else if (opt.startsWith("--") || /^-[a-zA-Z]+$/.test(opt)) i++;
+		else return { next: start };
+	}
+	return i + 1 < list.length ? { next: i + 1 } : { next: start };
+}
+function unwrapPerlAlarm(list, start) {
+	let i = start + 1, code = "";
+	while (i < list.length) {
+		const opt = list[i];
+		if (opt === "--") {
+			i++;
+			break;
+		}
+		if (!opt.startsWith("-")) break;
+		if (opt === "-e" || opt === "-E") {
+			if (++i >= list.length) return start;
+			code += list[i++] + "\n";
+		} else if (/^-[eE].+/.test(opt)) {
+			code += opt.slice(2) + "\n";
+			i++;
+		} else if (/^-[MmwIT]/.test(opt)) i++;
+		else return start;
+	}
+	if (!PERL_ALARM_RE.test(code) || i >= list.length) return start;
+	if (/\bshift\b/.test(code) && /^\d+(?:\.\d+)?$/.test(list[i] ?? "")) i++;
+	return i < list.length ? i : start;
+}
+function unwrapShellInvocation(list, start, base) {
+	let i = start + 1;
+	while (i < list.length) {
+		const opt = list[i];
+		if (!opt.startsWith("-") || opt === "--") return;
+		if (base === "fish" ? opt === "-c" || opt === "--command" : /^-[A-Za-z]*c$/.test(opt)) return list[i + 1];
+		if (base === "fish" && opt.startsWith("--command=")) return opt.slice(10);
+		i++;
+	}
+}
+function collectPrograms(command, depth, substantive, leadIns) {
+	if (depth > 8) return;
+	const body = shell.exec(command.trim())?.[2] ?? command;
+	for (const seg of tokenizeShellSegments(body)) {
+		let words = seg.words;
+		let idx = words.findIndex((v) => v && !isShellAssign(v));
+		let delegated = false;
+		while (idx >= 0 && idx < words.length) {
+			const base = words[idx].split("/").at(-1) ?? "";
+			if (base === "env") {
+				const res = unwrapEnv(words, idx);
+				if (res.split !== void 0) {
+					const splitSegs = tokenizeShellSegments(res.split);
+					if (splitSegs.length === 1) {
+						words = [...splitSegs[0].words, ...words.slice(res.next)];
+						idx = words.findIndex((v) => v && !isShellAssign(v));
+						continue;
+					}
+					collectPrograms(res.split, depth + 1, substantive, leadIns);
+					delegated = true;
+					break;
+				}
+				if (res.next <= idx) break;
+				idx = res.next;
+				continue;
+			}
+			if (base === "script") {
+				const res = unwrapScript(words, idx);
+				if (res.inline !== void 0) {
+					collectPrograms(res.inline, depth + 1, substantive, leadIns);
+					delegated = true;
+					break;
+				}
+				if (res.next <= idx) break;
+				idx = res.next;
+				continue;
+			}
+			if (SHELL_NAMES.has(base) || base === "fish") {
+				const nested = unwrapShellInvocation(words, idx, base);
+				if (nested !== void 0) {
+					collectPrograms(nested, depth + 1, substantive, leadIns);
+					delegated = true;
+					break;
+				}
+				break;
+			}
+			let next = idx;
+			if (base === "nice") next = unwrapNice(words, idx);
+			else if (base === "stdbuf") next = unwrapStdbuf(words, idx);
+			else if (base === "setsid") next = unwrapSetsid(words, idx);
+			else if (base === "caffeinate") next = unwrapCaffeinate(words, idx);
+			else if (base === "ionice") next = unwrapIonice(words, idx);
+			else if (base === "time" || base === "gtime") next = unwrapTime(words, idx);
+			else if (base === "timeout" || base === "gtimeout") next = unwrapTimeout(words, idx);
+			else if (base === "sudo") next = unwrapSudo(words, idx);
+			else if (base === "nohup" || base === "builtin") {
+				let j = idx + 1;
+				if (words[j] === "--") j++;
+				next = j < words.length ? j : idx;
+			} else if (base === "arch") next = unwrapArch(words, idx);
+			else if (base === "exec") next = unwrapExec(words, idx);
+			else if (base === "command") next = unwrapCommand(words, idx);
+			else if (base === "bundle") next = unwrapBundle(words, idx);
+			else if (base === "perl") next = unwrapPerlAlarm(words, idx);
+			if (next <= idx) break;
+			while (next < words.length && isShellAssign(words[next])) next++;
+			if (next >= words.length) break;
+			idx = next;
+		}
+		if (delegated) continue;
+		const n = idx >= 0 ? words[idx]?.split("/").at(-1) : void 0;
+		if (!n || !/^[\w.+:-]+$/.test(n)) continue;
+		if (!seg.hasRedir && LEAD_IN_COMMANDS.has(n)) leadIns.add(n);
+		else substantive.add(n);
+	}
+}
+function programs(command) {
+	const substantive = /* @__PURE__ */ new Set(), leadIns = /* @__PURE__ */ new Set();
+	collectPrograms(command, 0, substantive, leadIns);
+	const list = substantive.size ? [...substantive] : [...leadIns];
 	return list.length > 3 ? `${list.slice(0, 3).join(", ")} and ${list.length - 3} more` : list.join(", ") || void 0;
 }
 var brief = (text) => text && cap(text, 80);
@@ -2069,7 +2812,9 @@ function stepFromUpdate(data, tools) {
 	} else if (type === "plan" || type === "plan_update") return STEP_TODO;
 	else if (type === "compaction_summary_chunk" || type === "compaction_update" && !finished$1.has(data.status)) return STEP_COMPACTING;
 	else if (type === "tool_call" || type === "tool_call_update") {
-		const id = typeof data.toolCallId === "string" ? data.toolCallId : "", snap = tools.get(id) ?? {};
+		const id = typeof data.toolCallId === "string" ? data.toolCallId : "";
+		const prev = tools.get(id);
+		const snap = type === "tool_call" && prev && finished$1.has(prev.status ?? "") ? {} : prev ?? {};
 		for (const k of [
 			"name",
 			"title",
@@ -2095,6 +2840,14 @@ var stepSignature = ({ origin, tool, target }) => [
 	tool,
 	target
 ].join("\0");
+// src/work.ts
+var NON_TOOL_RESULT_STEP_TYPES = /* @__PURE__ */ new Set([
+	"PLANNER_RESPONSE",
+	"SYSTEM_MESSAGE",
+	"USER_INPUT",
+	"CHECKPOINT",
+	"ERROR_MESSAGE"
+]);
 var high = "MESSAGE_PRIORITY_HIGH";
 var low = "MESSAGE_PRIORITY_LOW";
 var skew = 5e3;
@@ -2134,6 +2887,33 @@ function validReport(r) {
 	const tool = fields(src.tool), call = fields(tool?.toolCall);
 	return !!tool && optStr(tool.conversationId) && (tool.toolCall === void 0 || !!call && typeof call.id === "string" && typeof call.name === "string" && optStr(call.argumentsJson));
 }
+function mergeReport(prev, time, idle) {
+	if (!prev || time > prev.time || time === prev.time && idle && !prev.idle) return {
+		time,
+		idle
+	};
+	return prev;
+}
+function classifyParentMessage(raw) {
+	const row = decode(raw);
+	if (!row) return {
+		unreadable: true,
+		validReport: false
+	};
+	const isValidReport = validReport(row);
+	const stop = stopNotice(row) ? date(row.timestamp, -Infinity) : -Infinity;
+	const rid = reportId(row);
+	const reportTime = rid !== void 0 ? date(row.timestamp, NaN) : NaN;
+	return {
+		unreadable: false,
+		validReport: isValidReport,
+		stopTime: Number.isFinite(stop) ? stop : void 0,
+		reportId: rid,
+		reportTime: Number.isFinite(reportTime) ? reportTime : void 0,
+		reportIdle: row.sender === "system",
+		sender: typeof row.sender === "string" && row.sender ? row.sender : void 0
+	};
+}
 var msgCache = /* @__PURE__ */ new WeakMap();
 function parsedMessages(m) {
 	const hit = msgCache.get(m);
@@ -2171,13 +2951,17 @@ function parsedMessages(m) {
 		if (allReportsValid && !validReport(row)) allReportsValid = false;
 		const rid = reportId(row);
 		if (rid !== void 0) {
-			const ts = date(row.timestamp, NaN);
-			if (Number.isFinite(ts)) reportsBySender.set(rid, Math.max(reportsBySender.get(rid) ?? -Infinity, ts));
+			const idle = row.sender === "system", ts = date(row.timestamp, NaN);
+			if (Number.isFinite(ts)) reportsBySender.set(rid, mergeReport(reportsBySender.get(rid), ts, idle));
 			else {
 				undatedReportsBySender ??= /* @__PURE__ */ new Map();
 				const list = undatedReportsBySender.get(rid);
-				if (list) list.push(k);
-				else undatedReportsBySender.set(rid, [k]);
+				const item = {
+					name: k,
+					idle
+				};
+				if (list) list.push(item);
+				else undatedReportsBySender.set(rid, [item]);
 			}
 		}
 	}
@@ -2240,12 +3024,41 @@ function unread(m, missing = false, since, ignored) {
 	}
 	return ids;
 }
+function isWakingSystemStep(step) {
+	const body = text(step.content);
+	return !transcriptStop(body) && (body.includes("priority=" + high) || !body.includes("priority=" + low));
+}
 function lastPending(transcript, user) {
-	const step = decode(lastLine(transcript)), body = text(step?.content);
-	if (user && step?.type === "USER_INPUT" || step?.type === "SYSTEM_MESSAGE" && (body.includes("priority=" + high) || !body.includes("priority=" + low))) return step;
+	let end = transcript.length, compacted = false;
+	while (end > 0) {
+		const nl = transcript.lastIndexOf("\n", end - 1);
+		const line = transcript.slice(nl + 1, end).trim();
+		end = nl;
+		if (!line) continue;
+		const step = decode(line);
+		if (!step) return;
+		if (step.type === "CHECKPOINT") {
+			compacted = true;
+			continue;
+		}
+		if (compacted && typeof step.type === "string" && !NON_TOOL_RESULT_STEP_TYPES.has(step.type)) {
+			const st = String(step.status ?? "").trim().toUpperCase();
+			if (st === "DONE" || st === "ERROR" || ACTIVE_STEPS.has(st)) return {
+				step,
+				compacted: true
+			};
+			return;
+		}
+		const body = text(step.content);
+		if (user && step.type === "USER_INPUT" || step.type === "SYSTEM_MESSAGE" && (body.includes("priority=" + high) || !body.includes("priority=" + low))) return {
+			step,
+			compacted: false
+		};
+		return;
+	}
 }
 function capturePendingReplyBaseline(m, transcript, missing = false, includeUser = false) {
-	const step = lastPending(transcript, includeUser)?.step_index;
+	const step = lastPending(transcript, includeUser)?.step.step_index;
 	return {
 		ignoredMessageIds: unread(m, missing),
 		...Number.isSafeInteger(step) && { ignoredTranscriptStep: step }
@@ -2260,9 +3073,9 @@ function mergePendingReplyBaseline(a, b) {
 }
 function pendingReply(m, transcript, since, missing = false, base, includeUser = false) {
 	if (unread(m, missing, since, base?.ignoredMessageIds).size) return true;
-	const row = lastPending(transcript, includeUser);
-	if (!row || base?.ignoredTranscriptStep !== void 0 && Number.isSafeInteger(row.step_index) && row.step_index <= base.ignoredTranscriptStep) return false;
-	return since === void 0 || date(row.created_at, Infinity) >= since - skew;
+	const hit = lastPending(transcript, includeUser);
+	if (!hit || base?.ignoredTranscriptStep !== void 0 && Number.isSafeInteger(hit.step.step_index) && hit.step.step_index <= base.ignoredTranscriptStep) return false;
+	return true;
 }
 var validChild = (id, v) => !!v && (v.conversationId === void 0 || v.conversationId === id);
 var terminal = (v) => v.state === "SUBAGENT_STATE_DONE" || v.state === "SUBAGENT_STATE_KILLED";
@@ -2276,20 +3089,61 @@ function aliveChildren(children) {
 }
 function lastReport(m, id, mtimes) {
 	const c = parsedMessages(m);
-	let t = c.reportsBySender.get(id);
+	let best = c.reportsBySender.get(id);
 	const undated = c.undatedReportsBySender?.get(id);
-	if (undated) for (const name of undated) {
+	if (undated) for (const { name, idle } of undated) {
 		const fb = mtimes?.get(name);
-		t = Math.max(t ?? -Infinity, Number.isFinite(fb) ? fb : Infinity);
+		best = mergeReport(best, Number.isFinite(fb) ? fb : Infinity, idle);
 	}
-	return t;
+	return best;
 }
-function childTranscriptFinalized(parent, child, record, reports, inbox, mtimes) {
+function lastChildTurnStep(transcript) {
+	let end = transcript.length;
+	while (end > 0) {
+		const nl = transcript.lastIndexOf("\n", end - 1);
+		const line = transcript.slice(nl + 1, end).trim();
+		end = nl;
+		if (!line) continue;
+		const step = decode(line);
+		if (!step) return;
+		if (step.type === "CHECKPOINT") continue;
+		if (step.type === "SYSTEM_MESSAGE" && !isWakingSystemStep(step)) continue;
+		return step;
+	}
+}
+function endsChildTurn(step) {
+	const st = String(step.status ?? "").trim().toUpperCase();
+	if (st === "CANCELED" || st === "CANCELLED" || step.type === "ERROR_MESSAGE") return true;
+	if (step.type !== "PLANNER_RESPONSE" || isActiveStep(step)) return false;
+	if (st === "ERROR") return true;
+	if (!Array.isArray(step.tool_calls) || !step.tool_calls.length) return true;
+	return step.tool_calls.every((c) => text(fields(c)?.name).trim() === "swarm_wait");
+}
+function hasOpenPostReportTurn(report, childInbox, transcript, wake) {
+	let wokenAt = -Infinity;
+	if (Number.isFinite(report.time)) for (const [, r] of parsedMessages(childInbox).entries) {
+		if (!r || stopNotice(r) || r.priority !== high) continue;
+		const ts = date(r.timestamp, -Infinity);
+		if (ts > report.time) wokenAt = Math.max(wokenAt, ts);
+	}
+	const woken = Number.isFinite(wokenAt);
+	if (!woken && report.idle) return false;
+	const lastStep = transcript !== void 0 ? lastChildTurnStep(transcript) : void 0;
+	if (!lastStep) return woken && wake === true;
+	if (!endsChildTurn(lastStep)) return true;
+	if (!woken) return false;
+	if (wake === true) return true;
+	const endedAt = date(lastStep.created_at, NaN);
+	if (!Number.isFinite(endedAt)) return false;
+	return endedAt < (MS_PREC_RE.test(text(lastStep.created_at)) ? wokenAt : Math.floor(wokenAt / 1e3) * 1e3);
+}
+function childTranscriptFinalized(parent, child, record, reports, inbox, mtimes, childTranscript, wake) {
 	const parsed = decode(record);
 	if (!validChild(child, parsed)) return false;
 	if (terminal(parsed)) return true;
 	const rep = lastReport(reports, child, mtimes);
-	return rep !== void 0 && rep > latest(inbox, (r) => r.sender === parent);
+	if (rep === void 0 || parentSentAfter(inbox, parent, rep.time)) return false;
+	return !hasOpenPostReportTurn(rep, inbox, childTranscript, wake);
 }
 var decodeArg = (v) => {
 	if (typeof v !== "string") return v;
@@ -2445,7 +3299,10 @@ var working = (name, v) => !isCoordinator(name, v) && !dead(v) && !parked(v);
 var latestStopNotice = (m) => parsedMessages(m).stopTime;
 var ancestorSentAfter = (inbox, ancestors, rep) => rep === void 0 || latest(inbox, (r) => typeof r.sender === "string" && ancestors.has(r.sender) && r.priority !== low) > rep;
 var parentSentAfter = (inbox, parent, rep) => rep === void 0 || latest(inbox, (r) => r.sender === parent && r.priority !== low) > rep;
-var hasParentSentAfterReport = (parent, child, reports, inbox, mtimes) => parentSentAfter(inbox, parent, lastReport(reports, child, mtimes));
+function hasChildOpenWork(parent, child, reports, inbox, mtimes, transcript, wake) {
+	const rep = lastReport(reports, child, mtimes);
+	return parentSentAfter(inbox, parent, rep?.time) || rep !== void 0 && hasOpenPostReportTurn(rep, inbox, transcript, wake);
+}
 var wakeOf = (id, box, map) => map ? id ? map.get(id) : void 0 : box ? inboxUnreadWake(box) : void 0;
 function stopped$1(time, inbox, step, wake, priorProc = false, now = Date.now(), noTranscript = false) {
 	if (time === void 0 || !Number.isFinite(time) || !inbox || wake !== false) return false;
@@ -2532,11 +3389,13 @@ function evaluateDescendantChild(input) {
 	if (stopped$1(Math.max(input.inheritedStop ?? -Infinity, pmc.stopTime), input.inbox, input.step, input.wake, false, input.now) || stopped$1(input.processStartedAt, input.inbox, input.step, input.wake, true, input.now, input.noTranscript ?? false)) return "stopped";
 	if (!input.parentMessagesComplete || pmc.unreadable || pmc.hasRead && !pmc.receipts || ic.unreadable) return "unknown";
 	const ancestors = new Set(input.ancestorIds?.length ? input.ancestorIds : [input.parentId]);
-	return ancestorSentAfter(input.inbox, ancestors, lastReport(input.parentMessages, input.childId, input.parentMtimes)) ? "live" : "reported";
+	const rep = lastReport(input.parentMessages, input.childId, input.parentMtimes);
+	if (ancestorSentAfter(input.inbox, ancestors, rep?.time) || rep !== void 0 && hasOpenPostReportTurn(rep, input.inbox, input.transcript, input.wake)) return "live";
+	return "reported";
 }
-function liveWorkAtIdle(files, baseline = files.pendingReplyBaseline) {
+function liveWorkAtIdle(files, baseline = files.pendingReplyBaseline, since = files.pendingReplySince) {
 	const { messages, transcript, inboxes, children } = files;
-	if (pendingReply(messages, transcript, void 0, files.receiptsUnavailable || files.messagesOverLimit, baseline)) return "live";
+	if (pendingReply(messages, transcript, since, files.receiptsUnavailable || files.messagesOverLimit, baseline)) return "live";
 	const mc = parsedMessages(messages), stop = mc.stopTime;
 	if (pendingBackgroundTasks(transcript, messages, Number.isFinite(stop) ? stop : 0, files.releasedCommands).length) return "live";
 	const last = lastLine(transcript);
@@ -2608,7 +3467,8 @@ function liveWorkAtIdle(files, baseline = files.pendingReplyBaseline) {
 		if (parsedMessages(box).unreadable) unknown = true;
 		const step = files.childSteps?.get(id), wake = wakeOf(id, box, files.childUnreadWake), noTr = files.childNoTranscript?.has(id) ?? false;
 		if (stopped$1(stop, box, step, wake, false, files.now) || stopped$1(files.processStartedAt, box, step, wake, true, files.now, noTr)) continue;
-		if (parentSentAfter(box, files.parentId, lastReport(messages, id, files.messageMtimes)) || files.childDescendantsLive?.has(id)) return "live";
+		const rep = lastReport(messages, id, files.messageMtimes);
+		if (parentSentAfter(box, files.parentId, rep?.time) || rep !== void 0 && hasOpenPostReportTurn(rep, box, files.childTranscripts?.get(id), wake) || files.childDescendantsLive?.has(id)) return "live";
 		if (files.childDescendantsUnknown?.has(id)) unknown = true;
 	}
 	return unknown ? "unknown" : "idle";
@@ -2735,11 +3595,12 @@ function reconcileChildren(parent, tracked, reports, records, inboxes, roster, o
 		const launches = box ? childLaunches(parent, box) : [], calls = new Set(launches.map((v) => v.id));
 		const step = options?.childSteps?.get(id), wake = wakeOf(id, box, options?.childUnreadWake), noTr = options?.childNoTranscript?.has(id) ?? false;
 		const rep = reportsValid ? lastReport(reports, id, options?.messageMtimes) : void 0;
+		const openAfterReport = rep !== void 0 && !!box && hasOpenPostReportTurn(rep, box, options?.childTranscripts?.get(id), wake);
 		let status;
 		if (deadSet.has(id) || validChild(id, rec) && terminal(rec)) status = "finished";
 		else if (resting.has(id) || stopped$1(stop, box, step, wake, false, options?.now) || !member && stopped$1(options?.processStartedAt, box, step, wake, true, options?.now, noTr)) status = "resting";
 		else if (!member && alive.has(id) && (options?.reportsFailed || options?.failedChildren?.has(id) || options?.budgetExceeded && !box)) status = void 0;
-		else if (member || box && reportsValid && alive.has(id) && (parentSentAfter(box, parent, rep) || options?.childDescendantsLive?.has(id))) status = "running";
+		else if (member || box && reportsValid && alive.has(id) && (parentSentAfter(box, parent, rep?.time) || openAfterReport || options?.childDescendantsLive?.has(id))) status = "running";
 		else if (!member && alive.has(id) && options?.childDescendantsUnknown?.has(id)) status = void 0;
 		else status = "resting";
 		let matched = false;
@@ -2766,6 +3627,7 @@ var str$2 = (v) => typeof v === "string" ? v.trim() : "";
 var limit$1 = (s, max = 4e3) => s.length <= max ? s : cut(s, max - 1) + "…";
 var FAILED_STATUS_RE = /^(ERROR|FAILED|CANCELLED|CANCELED)$/;
 var DELIVERED_RE = /<SYSTEM_MESSAGE>[^\S\n]*\n\s*\[Message\]/;
+var SYSTEM_TASK_SENDER_RE = /^[^/\s]+\/task-\S+$/;
 var failed$1 = (s) => FAILED_STATUS_RE.test(str$2(s).toUpperCase());
 var BOUNDARY = /* @__PURE__ */ new Set([
 	"PLANNER_RESPONSE",
@@ -2783,12 +3645,33 @@ var SHELL = /* @__PURE__ */ new Set([
 	"shell",
 	"bash"
 ]);
+var TRUNCATION_MARKER = /<truncated \d+ bytes>/;
+var CUT_EDIT_KEYS = [
+	"Target",
+	"TargetContent",
+	"Replacement",
+	"ReplacementContent",
+	"Content",
+	"CodeContent",
+	"Edits",
+	"ReplacementChunks",
+	"old_str",
+	"new_str",
+	"oldText",
+	"newText"
+];
 function delivered(text) {
 	const start = text.startsWith("[Message]") ? 0 : text.search(DELIVERED_RE);
-	if (start < 0) return "";
+	if (start < 0) return;
 	const end = text.indexOf("</SYSTEM_MESSAGE>", start), body = text.slice(start, end < 0 ? void 0 : end), i = body.indexOf(" content=");
-	return i < 0 ? "" : body.slice(i + 9).trim();
+	if (i < 0) return;
+	const header = body.slice(0, i);
+	return {
+		sender: /(?:^|\s)sender=(\S+)/.exec(header)?.[1],
+		text: body.slice(i + 9).trim()
+	};
 }
+var isSystemNoticeSender = (sender) => sender === "system" || !!sender && SYSTEM_TASK_SENDER_RE.test(sender);
 function latestPlannerModel(transcript) {
 	if (!transcript) return;
 	let end = transcript.length;
@@ -2803,14 +3686,70 @@ function latestPlannerModel(transcript) {
 		end = nl;
 	}
 }
-function toolStep(name, args, res, id, finalize) {
-	const raw = fields(args), input = raw ? Object.fromEntries(Object.entries(raw).map(([k, v]) => [k, decodeArg(v)])) : args ?? {};
+function decodeInputArgs(args) {
+	const raw = fields(args);
+	return raw ? Object.fromEntries(Object.entries(raw).map(([k, v]) => [k, decodeArg(v)])) : args ?? {};
+}
+function hasTruncationMarker(value, depth = 0) {
+	if (depth > 4) return false;
+	if (typeof value === "string") return TRUNCATION_MARKER.test(value);
+	if (Array.isArray(value)) return value.some((v) => hasTruncationMarker(v, depth + 1));
+	const obj = fields(value);
+	if (!obj) return false;
+	return Object.values(obj).some((v) => hasTruncationMarker(v, depth + 1));
+}
+function isCutEditArgs(name, args, rowTruncatedFields) {
+	if (!isDiffToolName(name)) return false;
+	const raw = fields(args);
+	const rowCut = Array.isArray(rowTruncatedFields) && rowTruncatedFields.some((f) => f === "tool_calls" || f === "args");
+	if (!raw) return rowCut;
+	for (const k of CUT_EDIT_KEYS) if (raw[k] !== void 0 && hasTruncationMarker(raw[k])) return true;
+	const decoded = decodeInputArgs(raw);
+	const obj = fields(decoded);
+	if (obj && (typeof obj.Edits === "string" || typeof obj.ReplacementChunks === "string")) return true;
+	return rowCut && extractToolDiffs(name, decoded) === void 0;
+}
+function cutEditStepIndices(transcript) {
+	const indices = /* @__PURE__ */ new Set();
+	if (!transcript) return indices;
+	for (const line of lines(transcript)) {
+		const row = decode(line);
+		if (!row || row.type !== "PLANNER_RESPONSE" || !Number.isSafeInteger(row.step_index) || row.step_index < 0 || !Array.isArray(row.tool_calls)) continue;
+		for (const raw of row.tool_calls) {
+			const call = fields(raw);
+			if (call && typeof call.name === "string" && isCutEditArgs(call.name, call.args, row.truncated_fields)) {
+				indices.add(row.step_index);
+				break;
+			}
+		}
+	}
+	return indices;
+}
+function parseFullTranscriptSteps(raw, wanted) {
+	const found = /* @__PURE__ */ new Map();
+	if (!raw || !wanted.size) return found;
+	let pos = 0;
+	while (pos < raw.length && found.size < wanted.size) {
+		const nl = raw.indexOf("\n", pos);
+		const line = (nl < 0 ? raw.slice(pos) : raw.slice(pos, nl)).trim();
+		pos = nl < 0 ? raw.length : nl + 1;
+		if (!line || !line.includes("PLANNER_RESPONSE")) continue;
+		const row = decode(line);
+		if (!row || row.type !== "PLANNER_RESPONSE") continue;
+		const idx = row.step_index;
+		if (Number.isSafeInteger(idx) && wanted.has(idx) && !found.has(idx)) found.set(idx, row);
+	}
+	return found;
+}
+function toolStep(name, args, res, id, finalize, cutEdit = false) {
+	const input = decodeInputArgs(args);
 	const prog = str$2(res?.status).toUpperCase();
 	const status = !res || ACTIVE.has(prog) ? finalize ? "cancelled" : "in_progress" : failed$1(prog) ? "failed" : "completed";
 	const err = str$2(res?.error), out = resultText(res?.content);
 	const output = status === "failed" || status === "cancelled" ? err || out : out || err;
 	const swarm = swarmTool(name), disp = swarm && swarmToolTitle(swarm, input), toolKind = disp?.kind ?? toolKindForName(name);
 	const summary = extractToolSummary(input), web = isWebSearchTool(name) && clean(fields(input)?.query), paths = extractToolPaths(input);
+	const diffs = cutEdit ? void 0 : extractToolDiffs(name, input);
 	return {
 		kind: "tool",
 		id,
@@ -2819,13 +3758,13 @@ function toolStep(name, args, res, id, finalize) {
 		...toolKind && { toolKind },
 		...isSubagentTool(name) || isSwarmTool(name) ? { subagent: true } : {},
 		...paths.length && { paths },
+		...diffs?.length && { diffs },
 		input: limit$1(JSON.stringify(input), 1e3),
 		...output && { result: limit$1(output) }
 	};
 }
 var SWARM_WAKE_RE = /^\[swarm\] new board message #\d+\b/;
 var SWARM_ASSIGN_RE = /^You have just started\. Your assignment\b/;
-var TRUNCATION_MARKER = /<truncated \d+ bytes>/;
 var CUT_PROBE_LENGTH = 64;
 var CUT_EDGE_SLACK = 4;
 function echoesPrompt(steps, requested) {
@@ -2851,7 +3790,7 @@ function echoesPrompt(steps, requested) {
 		if (pre.length > 0 && post.length > 0 && pre.length + post.length <= expected.length && expected.startsWith(pre) && expected.endsWith(post)) return true;
 		return head.length > 0 && tail.length > 0 && head.length + tail.length <= expected.length && expected.startsWith(head) && expected.endsWith(tail);
 	};
-	const stepBody = (row) => row.type === "SYSTEM_MESSAGE" ? norm(delivered(str$2(row.content))) : norm(str$2(row.content));
+	const stepBody = (row) => row.type === "SYSTEM_MESSAGE" ? norm(delivered(str$2(row.content))?.text ?? "") : norm(str$2(row.content));
 	const matchesExact = (row, body) => body === expected || truncatedExact(row, body);
 	const matchesSwarmAssignment = (row, body) => {
 		if (!SWARM_ASSIGN_RE.test(body)) return false;
@@ -2898,7 +3837,16 @@ function echoesPrompt(steps, requested) {
 	}
 	return echoes;
 }
-function transcriptSteps(transcript, childId, launchPrompt, finalize = false, truncated = false) {
+function matchFullCallArgs(call, pos, fullCalls) {
+	if (!fullCalls) return;
+	const atPos = fields(fullCalls[pos]);
+	if (atPos && atPos.name === call.name && (call.id === void 0 || atPos.id === void 0 || atPos.id === call.id)) return atPos.args;
+	if (typeof call.id === "string" && call.id) {
+		const byId = fullCalls.map(fields).find((c) => c !== void 0 && c.id === call.id && c.name === call.name);
+		if (byId) return byId.args;
+	}
+}
+function transcriptSteps(transcript, childId, launchPrompt, finalize = false, truncated = false, fullSteps) {
 	const byIdx = /* @__PURE__ */ new Map();
 	for (const line of lines(transcript)) {
 		const row = decode(line), idx = row?.step_index;
@@ -2907,16 +3855,39 @@ function transcriptSteps(transcript, childId, launchPrompt, finalize = false, tr
 	const rows = [...byIdx.values()].sort((a, b) => a.step_index - b.step_index), echoes = echoesPrompt(rows, launchPrompt), steps = [];
 	let headCutOff = truncated;
 	for (let i = 0; i < rows.length; i++) {
-		const { type, content, thinking, error, tool_calls, step_index, status } = rows[i];
-		if (echoes.has(step_index) || type === "CHECKPOINT") continue;
+		const row = rows[i];
+		const { type, content, thinking, error, tool_calls, step_index, status } = row;
+		if (echoes.has(step_index)) continue;
+		if (type === "CHECKPOINT") {
+			if (!headCutOff) steps.push({
+				kind: "notice",
+				severity: "info",
+				title: copy.activity.compaction
+			});
+			continue;
+		}
 		if (headCutOff && !BOUNDARY.has(type)) continue;
 		headCutOff = false;
-		if (type === "SYSTEM_MESSAGE" || type === "USER_INPUT") {
-			const p = type === "USER_INPUT" ? str$2(content) : delivered(str$2(content));
+		if (type === "USER_INPUT") {
+			const p = str$2(content);
 			if (p) steps.push({
 				kind: "asked",
 				text: limit$1(p)
 			});
+		} else if (type === "SYSTEM_MESSAGE") {
+			const msg = delivered(str$2(content));
+			if (msg?.text) {
+				if (isSystemNoticeSender(msg.sender)) steps.push({
+					kind: "notice",
+					severity: "info",
+					title: copy.activity.systemMessage,
+					description: limit$1(msg.text)
+				});
+				else steps.push({
+					kind: "asked",
+					text: limit$1(msg.text)
+				});
+			}
 		} else if (type === "PLANNER_RESPONSE") {
 			const thought = str$2(thinking), out = str$2(content), fail = str$2(error);
 			if (thought) steps.push({
@@ -2932,13 +3903,33 @@ function transcriptSteps(transcript, childId, launchPrompt, finalize = false, tr
 				severity: "error",
 				title: limit$1(fail)
 			});
+			const fullRow = fullSteps?.get(step_index);
+			const fullCalls = Array.isArray(fullRow?.tool_calls) ? fullRow.tool_calls : void 0;
+			const deferredCheckpoints = [];
 			if (Array.isArray(tool_calls)) for (const [pos, raw] of tool_calls.entries()) {
 				const call = fields(raw);
 				if (!call || typeof call.name !== "string" || !call.name.trim()) continue;
-				while (rows[i + 1]?.type === "CHECKPOINT") i++;
+				while (rows[i + 1]?.type === "CHECKPOINT") {
+					i++;
+					deferredCheckpoints.push(rows[i].step_index);
+				}
 				const next = rows[i + 1], outcome = next && !BOUNDARY.has(next.type) ? rows[++i] : void 0;
-				steps.push(toolStep(call.name, call.args, outcome, `child:${childId}:${step_index}:${pos}`, finalize));
+				let args = call.args;
+				let cutEdit = isCutEditArgs(call.name, args, row.truncated_fields);
+				if (cutEdit) {
+					const recovered = matchFullCallArgs(call, pos, fullCalls);
+					if (recovered !== void 0) {
+						args = recovered;
+						cutEdit = isCutEditArgs(call.name, args);
+					}
+				}
+				steps.push(toolStep(call.name, args, outcome, `child:${childId}:${step_index}:${pos}`, finalize, cutEdit));
 			}
+			for (const cpIdx of deferredCheckpoints) if (!echoes.has(cpIdx)) steps.push({
+				kind: "notice",
+				severity: "info",
+				title: copy.activity.compaction
+			});
 		} else if (type === "ERROR_MESSAGE" || failed$1(status)) {
 			const fail = str$2(error) || resultText(content);
 			if (fail) steps.push({
@@ -3486,15 +4477,18 @@ function parseSessionFiles(text, parent, child) {
 	if (receiptsFit) used += receipts.size;
 	const messages = [], omittedMessages = [];
 	let included = 0;
-	for (const { size, ...file } of inbox) if (file.name === "read") {
-		if (receiptsFit) messages.push(file);
-		else if (child) return;
-	} else if (size <= MAX_FILE && included < limit && used + size <= MAX_BYTES) {
-		messages.push(file);
-		included++;
-		used += size;
-	} else if (child) return;
-	else omittedMessages.push(file.name);
+	for (const file of inbox) {
+		const { size } = file;
+		if (file.name === "read") {
+			if (receiptsFit) messages.push(file);
+			else if (child) return;
+		} else if (size <= MAX_FILE && included < limit && used + size <= MAX_BYTES) {
+			messages.push(file);
+			included++;
+			used += size;
+		} else if (child) return;
+		else omittedMessages.push(file.name);
+	}
 	return {
 		root,
 		transcript,
@@ -3508,7 +4502,7 @@ function parseSessionFiles(text, parent, child) {
 		swarm
 	};
 }
-// src/provider-error.ts
+var AUTH_RESUME_DELAY_MS = 6e4;
 var AUTH_GRANT_RE = /\b(?:invalid_rapt|invalid_grant)\b/i;
 var sameLog = (a, b) => !a.inode || a.inode === b.inode;
 var logStepAfter = (before, after) => after && sameLog(before, after) && after.max > before.max ? after : void 0;
@@ -3528,6 +4522,14 @@ function transcriptPlannerFinalState(transcript, stepIndex) {
 	return "final";
 }
 var isTranscriptPlannerFinal = (transcript, stepIndex) => transcriptPlannerFinalState(transcript, stepIndex) === "final";
+function hasTranscriptCompletedPlannerResponse(transcript, sinceStepIndex) {
+	if (!transcript || !Number.isSafeInteger(sinceStepIndex)) return false;
+	for (const line of lines(transcript)) {
+		const row = decode(line);
+		if (row && typeof row.step_index === "number" && row.step_index > sinceStepIndex && row.type === "PLANNER_RESPONSE" && row.status === "DONE") return true;
+	}
+	return false;
+}
 function parseSessionLog(text) {
 	const [inode, row, ...extra] = lines(text);
 	if (inode === "absent" && row === void 0) return {
@@ -3543,8 +4545,8 @@ function parseSessionLog(text) {
 	try {
 		const arr = JSON.parse(row), d = Array.isArray(arr) && arr.length === 1 ? fields(arr[0]) : void 0;
 		if (!d) return;
-		const { max, type, status, payload, reached, input } = d;
-		if (max !== null && (!Number.isSafeInteger(max) || max < 0) || type !== null && !Number.isInteger(type) || status != null && !Number.isInteger(status) || payload !== null && typeof payload !== "string" || reached !== 0 && reached !== 1 || input !== void 0 && (!Number.isSafeInteger(input) || input < 0)) return;
+		const { max, type, status, payload, reached, input, completed } = d;
+		if (max !== null && (!Number.isSafeInteger(max) || max < 0) || type !== null && !Number.isInteger(type) || status != null && !Number.isInteger(status) || payload !== null && typeof payload !== "string" || reached !== 0 && reached !== 1 || input !== void 0 && (!Number.isSafeInteger(input) || input < 0) || completed != null && completed !== 0 && completed !== 1) return;
 		return {
 			inode,
 			max: max ?? -1,
@@ -3552,7 +4554,8 @@ function parseSessionLog(text) {
 			status: status ?? void 0,
 			payload: payload ?? void 0,
 			reached: reached === 1,
-			...input !== void 0 && { userInputs: input }
+			...input !== void 0 && { userInputs: input },
+			...completed != null && { completedPlannerResponse: completed === 1 }
 		};
 	} catch {
 		return;
@@ -3588,7 +4591,7 @@ function parseErrorText(text) {
 			detail: m[1]
 		};
 	}
-	const s = /(?<![A-Z_])([A-Z_]+) \(code (\d{3})\): (\P{Cc}+)/u.exec(text);
+	const s = /((?<![A-Z_])[A-Z_]+|\d{3}) \(code (\d{3})\): (\P{Cc}+)/u.exec(text);
 	return {
 		text,
 		code: s?.[2],
@@ -3610,11 +4613,15 @@ function jsonEnd(text, start) {
 		else if (!quoted && ch === "}" && --depth === 0) return i + 1;
 	}
 }
-function verificationUrl(text) {
-	for (const m of text.matchAll(/\{\s*"error"\s*:/g)) {
+function* errorJsonBodies(text) {
+	for (const m of text.matchAll(/\{\s*(?:"type"\s*:\s*"error"\s*,\s*)?"error"\s*:/g)) {
 		const end = jsonEnd(text, m.index);
-		if (!end) continue;
-		const err = fields(decode(text.slice(m.index, end))?.error);
+		if (end) yield text.slice(m.index, end);
+	}
+}
+function verificationUrl(text) {
+	for (const json of errorJsonBodies(text)) {
+		const err = fields(decode(json)?.error);
 		if (err?.code !== 403 || err.status !== "PERMISSION_DENIED" || !Array.isArray(err.details)) continue;
 		for (const entry of err.details) {
 			const d = fields(entry);
@@ -3627,11 +4634,17 @@ function verificationUrl(text) {
 	}
 }
 var SECRET_KEYS = "(?:access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|authorization|credential|client[_-]?secret|password|secret|token|rapt|(?:set-)?cookie)";
+var AUTH_SCHEMES = "(?:Bearer|Basic|Digest|AWS4-HMAC-SHA256)";
+var NO_LABEL = `(?!(?:[\\w-]*${SECRET_KEYS}|(?:proxy-)?authorization|(?:set-)?cookie)\\b\\s*(?:[:=]|%(?:25)*3[AaDd])|${AUTH_SCHEMES}\\b\\s)`;
+var PARAM_AUTH_PAIR = `[A-Za-z_][\\w-]*=(?:\\\\"(?:\\\\\\\\.|[^"\\\\])*\\\\"|"(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|(?:[^\\s,;}"'\\])]+|;(?![\\s,;}"'\\])]|$))+)`;
+var PARAM_AUTH_SCHEME_RE = new RegExp(`\\b(Digest|AWS4-HMAC-SHA256)\\s+${PARAM_AUTH_PAIR}(?:\\s*,\\s*${PARAM_AUTH_PAIR})*`, "giu");
 var QUOTED_HEADER_SECRET_RE = /(\\*["'](?:(?:proxy-)?authorization|(?:set-)?cookie)\\*["']\s*:\s*)[^\r\n]*/giu;
 var HEADER_SECRET_RE = /(?:(?<![\w-])|(?<=\\[nrt]))((?:proxy-)?authorization|(?:set-)?cookie)\s*:\s*[^\r\n]*/giu;
 var QUOTED_SECRET = new RegExp(`(["'][\\w-]*${SECRET_KEYS}["']\\s*:\\s*)(?:("(?:\\\\.|[^"\\\\])*")|('(?:\\\\.|[^'\\\\])*'))`, "giu");
-var PLAIN_SECRET = new RegExp(`((?<![\\w-])[\\w-]*${SECRET_KEYS}\\b\\s*(?:[:=]|%(?:25)*3[AaDd])\\s*)(?:(?:Bearer|Basic)\\s+)?(?:"(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|\`[^\`]*\`|[^\\s,;]+)`, "giu");
-var AUTH_SCHEME_RE = /\b(Bearer|Basic)\s+("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`[^`]*`|[^\s,;]+)/giu;
+var PLAIN_SECRET = new RegExp(`((?<![\\w-])[\\w-]*${SECRET_KEYS}\\b\\s*(?:[:=]|%(?:25)*3[AaDd])\\s*)(?:${AUTH_SCHEMES}\\s+)?(?:"(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|\`[^\`]*\`|${NO_LABEL}[^\\s,;]+)`, "giu");
+var AUTH_SCHEME_RE = new RegExp(`\\b(Bearer|Basic)\\s+("(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|\`[^\`]*\`|${NO_LABEL}[^\\s,;]+)`, "giu");
+var PAIR_TOKEN_RE = /(\/pair)([?#])[^\s<>"')\]}]+/giu;
+var GOOGLE_ACCOUNTS_TOKEN_RE = /(?<![A-Za-z0-9.-])accounts\.google\.com[/?#](?!\[REDACTED\])[^\s<>"')\]}]*/giu;
 var AUTH_SCHEME_PROSE = /* @__PURE__ */ new Set([
 	"or",
 	"and",
@@ -3668,12 +4681,15 @@ function redactClean(input) {
 		try {
 			const u = new URL(raw.slice(0, raw.length - tail.length));
 			u.username = u.password = u.search = u.hash = "";
+			if (u.hostname.toLowerCase() === "accounts.google.com") return `${u.origin}/[REDACTED]${tail}`;
 			return u.href + tail;
 		} catch {
 			return "[REDACTED_URL]";
 		}
 	});
-	out = out.replace(QUOTED_SECRET, (_, prefix, dq) => dq ? `${prefix}"[REDACTED]"` : `${prefix}'[REDACTED]'`).replace(AUTH_SCHEME_RE, (match, scheme, value, offset, source) => {
+	if (out.includes("/pair")) out = out.replace(PAIR_TOKEN_RE, "$1$2[REDACTED]");
+	out = out.replace(GOOGLE_ACCOUNTS_TOKEN_RE, "accounts.google.com/[REDACTED]");
+	out = out.replace(QUOTED_SECRET, (_, prefix, dq) => dq ? `${prefix}"[REDACTED]"` : `${prefix}'[REDACTED]'`).replace(PARAM_AUTH_SCHEME_RE, "$1 [REDACTED]").replace(AUTH_SCHEME_RE, (match, scheme, value, offset, source) => {
 		const [token, tail] = splitQuotedTail(value, offset > 0 ? source[offset - 1] : "");
 		const prev = source.slice(0, offset).replace(/[\s"'`]+$/u, "").at(-1);
 		if (prev !== ":" && prev !== "=" && !/^["'`]/.test(token) && AUTH_SCHEME_PROSE.has(token.replace(/[.!?)]+$/gu, "").toLowerCase())) return match;
@@ -3688,11 +4704,23 @@ function redactClean(input) {
 function providerFailureMessage(message) {
 	return redactClean(stripControl(message));
 }
-var TRAILING_SECRET_KEY_RE = new RegExp(`(?:^|[\\s"'\`,;{([\\\\])(?:(?:proxy-)?authorization|(?:set-)?cookie|[\\w-]*${SECRET_KEYS})["']?\\s*(?:[:=]|%(?:25)*3[AaDd])(?:\\s*(["'\`]?)(?:(Bearer|Basic))?)?\\s*$`, "iu");
-var TRAILING_AUTH_SCHEME_RE = /(["'`]?)\b(?:Bearer|Basic)\s*$/iu;
-var LEADING_VALUE_RE = /^(\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`[^`]*`|[^\s,;]+)/u;
-var LEADING_SCHEME_ONLY_RE = /^\s*(["'`]?)(?:Bearer|Basic)\s*$/iu;
-var LEADING_SCHEME_VALUE_RE = /^(\s*)(Bearer|Basic)(\s+)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`[^`]*`|[^\s,;]+)/iu;
+var AUTH_SCHEME_NAMES = [
+	"bearer",
+	"basic",
+	"digest",
+	"aws4-hmac-sha256"
+];
+var isAuthSchemePrefix = (s) => {
+	const low = s.toLowerCase();
+	return low.length > 0 && AUTH_SCHEME_NAMES.some((n) => n.startsWith(low));
+};
+var TRAILING_SECRET_KEY_RE = new RegExp(`(?:^|[\\s"'\`,;{([\\\\])(?:(?:proxy-)?authorization|(?:set-)?cookie|[\\w-]*${SECRET_KEYS})["']?\\s*(?:[:=]|%(?:25)*3[AaDd])(?:\\s*(["'\`]?)(${AUTH_SCHEMES}))?\\s*$`, "iu");
+var TRAILING_HEADER_PARTIAL_SCHEME_RE = new RegExp(`(?:^|[\\s"'\`,;{([\\\\])(?:(?:proxy-)?authorization|(?:set-)?cookie|[\\w-]*${SECRET_KEYS})["']?\\s*(?:[:=]|%(?:25)*3[AaDd])\\s*["'\`]?([A-Za-z0-9-]+)$`, "iu");
+var TRAILING_AUTH_SCHEME_RE = new RegExp(`(["'\`]?)\\b${AUTH_SCHEMES}\\s*$`, "iu");
+var LEADING_VALUE_RE = new RegExp(`^(\\s*)("(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|\`[^\`]*\`|${NO_LABEL}[^\\s,;]+)`, "u");
+var LEADING_PARAM_LIST_RE = new RegExp(`^(\\s*)(${PARAM_AUTH_PAIR}(?:\\s*,\\s*${PARAM_AUTH_PAIR})*)`, "u");
+var LEADING_SCHEME_ONLY_RE = new RegExp(`^\\s*(["'\`]?)${AUTH_SCHEMES}\\s*$`, "iu");
+var LEADING_SCHEME_VALUE_RE = new RegExp(`^(\\s*)(${AUTH_SCHEMES})(\\s+)("(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|\`[^\`]*\`|${NO_LABEL}[^\\s,;]+)`, "iu");
 function trailingRedactState(raw) {
 	const key = TRAILING_SECRET_KEY_RE.exec(raw);
 	if (key) return {
@@ -3709,6 +4737,17 @@ function trailingRedactState(raw) {
 		opener: ""
 	};
 }
+function sanitizeOverflowTail(raw) {
+	const clean = stripControl(raw);
+	if (!clean.trim()) return "";
+	const key = TRAILING_SECRET_KEY_RE.exec(clean);
+	if (key) return clean.slice(key.index).slice(-96);
+	const partial = TRAILING_HEADER_PARTIAL_SCHEME_RE.exec(clean);
+	if (partial && isAuthSchemePrefix(partial[1])) return clean.slice(partial.index).slice(-96);
+	const scheme = TRAILING_AUTH_SCHEME_RE.exec(clean);
+	if (scheme) return clean.slice(scheme.index).slice(-96);
+	return redactClean(clean).slice(-96);
+}
 function createLineRedactor() {
 	let mode = "none", opener = "";
 	const reset = () => {
@@ -3717,6 +4756,7 @@ function createLineRedactor() {
 	};
 	return {
 		reset,
+		sanitizeOverflowTail,
 		observeOmitted(tail) {
 			const clean = stripControl(tail);
 			if (!clean.trim()) return;
@@ -3751,13 +4791,20 @@ function createLineRedactor() {
 					}
 				}
 			} else if (mode === "scheme_strict" || mode === "scheme_loose") {
-				const val = LEADING_VALUE_RE.exec(clean);
-				if (val) {
-					const [token, tail] = splitQuotedTail(val[2], opener);
-					const rest = clean.slice(val[0].length);
-					if (!(mode === "scheme_loose" && !opener && !/^["'`]/.test(token) && AUTH_SCHEME_PROSE.has(token.replace(/[.!?)]+$/gu, "").toLowerCase()))) {
-						working = `${val[1]}[REDACTED]${tail}${rest}`;
-						remainder = tail + rest;
+				const paramList = LEADING_PARAM_LIST_RE.exec(clean);
+				if (paramList) {
+					const rest = clean.slice(paramList[0].length);
+					working = `${paramList[1]}[REDACTED]${rest}`;
+					remainder = rest;
+				} else {
+					const val = LEADING_VALUE_RE.exec(clean);
+					if (val) {
+						const [token, tail] = splitQuotedTail(val[2], opener);
+						const rest = clean.slice(val[0].length);
+						if (!(mode === "scheme_loose" && !opener && !/^["'`]/.test(token) && AUTH_SCHEME_PROSE.has(token.replace(/[.!?)]+$/gu, "").toLowerCase()))) {
+							working = `${val[1]}[REDACTED]${tail}${rest}`;
+							remainder = tail + rest;
+						}
 					}
 				}
 			}
@@ -3783,10 +4830,20 @@ var SAFE_AUTH_REASONS = [
 	[LICENSE_DENIED_RE, copy.error.authReason.licenseDenied]
 ];
 var SAFE_AUTH_MESSAGES = new Set(Object.values(copy.error.authReason));
+var ELIGIBILITY_FAILED_RE = /Eligibility check failed:\s*([^\r\n]+)/i;
+var ELIGIBILITY_PREFIX = copy.error.eligibilityFailed("");
+function formatEligibilityReason(raw) {
+	const clean = providerFailureMessage(raw);
+	if (!clean) return "";
+	return copy.error.eligibilityFailed(clean.length > 240 ? cut(clean, 239) + "…" : clean);
+}
 function safeAuthReason(raw) {
 	if (!raw) return "";
 	if (SAFE_AUTH_MESSAGES.has(raw)) return raw;
+	if (raw.startsWith(ELIGIBILITY_PREFIX) && raw.length > ELIGIBILITY_PREFIX.length) return formatEligibilityReason(raw.slice(ELIGIBILITY_PREFIX.length));
 	for (const [re, message] of SAFE_AUTH_REASONS) if (re.test(raw)) return message;
+	const elig = ELIGIBILITY_FAILED_RE.exec(raw);
+	if (elig?.[1]) return formatEligibilityReason(elig[1]);
 	return "";
 }
 var MODEL_PREPOSITION_SUFFIX_RE = /\b(?:for|on|with|in|using|by|of|from)\s+$/i;
@@ -3834,14 +4891,56 @@ function resetTime(text, now) {
 	const d = new Date(now + Math.ceil(elapsed));
 	if (elapsed > 0 && Number.isFinite(+d)) return d.toISOString();
 }
+var ISO_OFFSET_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i;
+function parseIsoDateTime(value) {
+	if (typeof value !== "string") return;
+	const trimmed = value.trim();
+	const m = ISO_OFFSET_RE.exec(trimmed);
+	if (!m) return;
+	const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]), h = Number(m[4]), mi = Number(m[5]), s = Number(m[6]);
+	if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || s > 59) return;
+	const dayCheck = new Date(Date.UTC(y, mo - 1, d));
+	if (dayCheck.getUTCFullYear() !== y || dayCheck.getUTCMonth() !== mo - 1 || dayCheck.getUTCDate() !== d) return;
+	const ms = Date.parse(trimmed);
+	if (Number.isFinite(ms)) return new Date(ms).toISOString();
+}
 var UNSUPPORTED_MIME_RE = /^Unable to submit request because it has a mimeType parameter with value .+, which is not supported\./i;
-var malformed = ({ code, name, detail }) => {
-	if (code !== "400" || name !== "INVALID_ARGUMENT") return false;
-	const trimmed = detail?.trim() ?? "";
-	return /^Unable to process input(?: image\.|: the file or media data is empty, corrupted, or malformed\.)/.test(trimmed) || UNSUPPORTED_MIME_RE.test(trimmed);
+var INVALID_MEDIA_GO_DETAILS_RE = /Status: INVALID_ARGUMENT, Details: \[map\[[^\n]*\breason:INVALID_MEDIA\b/;
+var INVALID_MEDIA_PHRASE_RE = /\bUnable to process input(?: image\.|: the file or media data is empty, corrupted, or malformed\.|\b[^\n]{0,120}\b(?:empty, corrupted, or malformed|invalid media)\b)/i;
+var malformed = ({ text, code, name, detail }) => {
+	if (code === "400" && name === "INVALID_ARGUMENT") {
+		const trimmed = detail?.trim() ?? "";
+		if (INVALID_MEDIA_PHRASE_RE.test(trimmed) || UNSUPPORTED_MIME_RE.test(trimmed)) return true;
+	}
+	if ((!code || code === "400") && (!name || name === "INVALID_ARGUMENT") && INVALID_MEDIA_GO_DETAILS_RE.test(text)) return true;
+	for (const json of errorJsonBodies(text)) {
+		const err = fields(decode(json)?.error);
+		if (err?.code !== 400 || err.status !== "INVALID_ARGUMENT" || !Array.isArray(err.details)) continue;
+		for (const entry of err.details) {
+			const d = fields(entry);
+			if (d?.["@type"] === "type.googleapis.com/google.rpc.ErrorInfo" && d.reason === "INVALID_MEDIA") return true;
+		}
+	}
+	return false;
 };
 var INLINE_MEDIA_BUDGET_RE = /mediaresolve: request inline media budget exceeded|\brequest media exceeds limit\b/i;
 var THIRD_PARTY_QUOTA_RE = /\bthird-party quota reached\b/i;
+var EXPLICIT_QUOTA_LIMIT_RE = /(?<![A-Z_])(?:QUOTA_EXHAUSTED|RESOURCE_EXHAUSTED|NON_RETRYABLE_QUOTA_EXCEEDED)\b|\b(?:usage[_ -]?limit|rate[_ -]?limit|quota)\b/i;
+var SERVER_OVERLOAD_CODES = /* @__PURE__ */ new Set([
+	"overloaded_error",
+	"server_is_overloaded",
+	"server_error",
+	"overloaded",
+	"529",
+	529
+]);
+var SERVER_OVERLOAD_MARKER_RE = /\b(?:overloaded_error|server_is_overloaded|server_error)\b|\b(?:HTTP|Error)\s+529\b|\(code 529\)|\\?"code\\?"\s*:\s*529\b|\b529\b[^\n]{0,40}\boverloaded\b|\bstatus:\s*(?:529|OVERLOADED)\b|(?:\\?"message\\?"\s*:\s*\\?"|Message:\s*|:\s*)Overloaded(?=[."'\s,}\\)]|$)/i;
+var INCOMPLETE_TOOL_CALL_RE = /\bexpected tool step at index \d+, got CORTEX_STEP_TYPE_UNSPECIFIED\b/;
+var WRONG_ARCH_RE = /\bENOEXEC\b|\bexec format error\b|\bBad CPU type in executable\b/i;
+var PERMISSION_DENIED_RE = /\b(?:EPERM|EACCES)\b|\bOperation not permitted\b/i;
+var KEYRING_AUTH_START = "ACP Request received: authenticate";
+var KEYRING_LOADED_TOKEN_RE = /^I.* keyring\.go:\d+\] +keyringAuth: loaded token\b/m;
+var KEYRING_NETWORK_FAIL_RE = /^W.* keyring\.go:\d+\] +keyringAuth: (?:token validation failed due to network error|timed out after )/m;
 var SQLITE_DISK_FULL_RE = /\bSQLITE_FULL\b|database or disk is full/i;
 var OS_DISK_FULL_RE = /\bENOSPC\b|no space left on device/i;
 var INOTIFY_LIMIT_RE = /\binotify(?:_[a-z0-9_]+)?\b|\bfile watch(?:er)?s?\b|\buser limit on the total number of inotify watches\b/i;
@@ -3852,6 +4951,85 @@ var INVALID_STREAM_CHUNK_RE = /\biterateResponseStream: invalid stream chunk:/;
 var STREAM_IDLE_TIMEOUT_RE = /\brequest failed: stream idle timeout\b/;
 var NETWORK_ISSUE_BANNER_RE = /There was a network issue connecting to the server, please try again\./;
 var TRANSPORT_ERROR_LINE_RE = /\b(?:stream reading error|request failed: (?:Post|Get) "https?:\/\/[^"\n]{1,512}"): [^\n]{0,256}(?:unexpected EOF|(?<![A-Za-z0-9_])EOF|connection reset by peer|broken pipe|network is unreachable|no such host|TLS handshake timeout|i\/o timeout|context deadline exceeded|connection refused|use of closed network connection)(?![A-Za-z0-9_])/;
+var CONNECTION_LOST_MESSAGES = /* @__PURE__ */ new Set([
+	copy.error.networkError,
+	copy.error.streamIdleTimeout,
+	copy.error.connectionLost,
+	copy.error.toolsDisconnected,
+	copy.error.authOffline
+]);
+var HTTP_STATUS_RE = /\b(?:HTTP\s{0,8}[45]\d\d|Error\s{1,8}[45]\d\d|status(?:\s{1,8}code)?(?:\s{0,8}[=:]\s{0,8}|\s{1,8})[45]\d\d)\b|\(\s{0,8}code\s{1,8}[45]\d\d\s{0,8}\)/i;
+var isHttp4xx5xx = (v) => typeof v === "number" ? Number.isInteger(v) && v >= 400 && v <= 599 : typeof v === "string" && /^[45]\d\d$/.test(v.trim());
+function dataHasHttpStatus(data) {
+	const rec = fields(data);
+	if (!rec) return false;
+	if (isHttp4xx5xx(rec.code) || isHttp4xx5xx(rec.status) || isHttp4xx5xx(rec.statusCode) || isHttp4xx5xx(rec.httpStatus)) return true;
+	const err = fields(rec.error);
+	return !!err && (isHttp4xx5xx(err.code) || isHttp4xx5xx(err.status) || isHttp4xx5xx(err.statusCode) || isHttp4xx5xx(err.httpStatus));
+}
+var hasHttpStatus = (text, code, data) => isHttp4xx5xx(code) || dataHasHttpStatus(data) || isHttp4xx5xx(parseErrorText(text).code) || HTTP_STATUS_RE.test(text);
+var TAIL_HEADER_RE = /^==> [^\r\n]+ <==\r?\n?/gm;
+var RAW_CONNECTION_LOST_RE = /\b(?:ECONNRESET|ECONNREFUSED|ENETUNREACH|EHOSTUNREACH|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EPIPE|ERR_NETWORK|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|socket hang up|connection reset by peer|connection refused|broken pipe|network is unreachable|no such host|TLS handshake timeout|i\/o timeout|unexpected EOF|use of closed network connection|stream idle timeout|fetch failed)\b/i;
+function matchesPosixError(err, codes, pattern) {
+	let cur = err;
+	for (let depth = 0; cur != null && depth < 5; depth++) {
+		if (typeof cur === "string") return pattern.test(cur);
+		if (typeof cur !== "object") return false;
+		const rec = cur;
+		if (typeof rec.code === "string" && codes.includes(rec.code)) return true;
+		if (typeof rec.message === "string" && pattern.test(rec.message)) return true;
+		if (typeof rec.stderr === "string" && pattern.test(rec.stderr)) return true;
+		cur = rec.cause;
+	}
+	return false;
+}
+function isWrongArchError(err) {
+	return matchesPosixError(err, ["ENOEXEC"], WRONG_ARCH_RE);
+}
+function isPermissionDeniedError(err) {
+	return matchesPosixError(err, ["EPERM", "EACCES"], PERMISSION_DENIED_RE);
+}
+function isServerOverloadFault(text, name) {
+	if (!text && !name) return false;
+	if (EXPLICIT_QUOTA_LIMIT_RE.test(text) || THIRD_PARTY_QUOTA_RE.test(text)) return false;
+	if (name && EXPLICIT_QUOTA_LIMIT_RE.test(name)) return false;
+	for (const json of errorJsonBodies(text)) {
+		const err = fields(decode(json)?.error);
+		if (!err) continue;
+		const reasons = [
+			err.type,
+			err.code,
+			err.status
+		];
+		if (reasons.some((r) => typeof r === "string" && /limit|quota/i.test(r))) return false;
+		if (reasons.some((r) => SERVER_OVERLOAD_CODES.has(typeof r === "string" ? r.toLowerCase() : r))) return true;
+	}
+	if (name === "529" || /^OVERLOADED$/i.test(name ?? "")) return true;
+	return SERVER_OVERLOAD_MARKER_RE.test(text);
+}
+function isCrashLogKeyringNetworkError(log) {
+	if (!log) return false;
+	let body = log;
+	if (body.startsWith("DF ")) {
+		const nl = body.indexOf("\n");
+		body = nl < 0 ? "" : body.slice(nl + 1);
+	}
+	if (body.startsWith("LOG\n")) body = body.slice(4);
+	else if (body === "LOG") body = "";
+	if (!body) return false;
+	const latest = body.split(TAIL_HEADER_RE).at(-1) ?? "";
+	const idx = latest.lastIndexOf(KEYRING_AUTH_START);
+	const slice = idx >= 0 ? latest.slice(idx) : latest;
+	return KEYRING_LOADED_TOKEN_RE.test(slice) && KEYRING_NETWORK_FAIL_RE.test(slice);
+}
+function isConnectionLostMessage(message) {
+	if (!message) return false;
+	const trimmed = message.trim();
+	if (!trimmed) return false;
+	if (CONNECTION_LOST_MESSAGES.has(trimmed)) return true;
+	if (hasHttpStatus(trimmed)) return false;
+	return NETWORK_ISSUE_BANNER_RE.test(trimmed) || STREAM_IDLE_TIMEOUT_RE.test(trimmed) || TRANSPORT_ERROR_LINE_RE.test(trimmed) || RAW_CONNECTION_LOST_RE.test(trimmed);
+}
 function isDiskFullText(text) {
 	if (SQLITE_DISK_FULL_RE.test(text)) return true;
 	if (!OS_DISK_FULL_RE.test(text)) return false;
@@ -3875,16 +5053,30 @@ function isCrashLogDiskFull(raw, minAvailKb = 1024) {
 	return !!body && isDiskFullText(body);
 }
 function classifyProcessExit(code, stderr) {
-	if (code !== 2 || !stderr) return;
-	const abort = stderr.lastIndexOf("\nSIGABRT: abort");
-	const end = abort >= 0 ? abort : stderr.length;
-	if (isDiskFullText(stderr.slice(Math.max(0, end - 8192), end))) return {
-		message: copy.error.diskFull,
-		broken: false,
-		retry: false
-	};
+	if (!stderr) return;
+	if (code === 2) {
+		const abort = stderr.lastIndexOf("\nSIGABRT: abort");
+		const end = abort >= 0 ? abort : stderr.length;
+		if (isDiskFullText(stderr.slice(Math.max(0, end - 8192), end))) return {
+			message: copy.error.diskFull,
+			broken: false,
+			retry: false
+		};
+	}
+	if (code !== null && code !== 0) {
+		if (isWrongArchError(stderr)) return {
+			message: copy.error.wrongArchitecture,
+			broken: false,
+			retry: false
+		};
+		if (isPermissionDeniedError(stderr)) return {
+			message: copy.error.permissionDenied,
+			broken: false,
+			retry: false
+		};
+	}
 }
-function classifyStructured(failure, reason, now, reached = false) {
+function classifyStructured(failure, reason, now, reached = false, data) {
 	const { text, code, name, detail } = failure;
 	if (AUTH_GRANT_RE.test(text)) {
 		const info = safeAuthReason(detail) || safeAuthReason(text);
@@ -3906,10 +5098,27 @@ function classifyStructured(failure, reason, now, reached = false) {
 		broken: false,
 		retry: false
 	};
+	if (isWrongArchError(text)) return {
+		message: copy.error.wrongArchitecture,
+		broken: false,
+		retry: false
+	};
+	if (isPermissionDeniedError(text)) return {
+		message: copy.error.permissionDenied,
+		broken: false,
+		retry: false
+	};
 	if (INLINE_MEDIA_BUDGET_RE.test(text)) return {
 		message: copy.error.inlineMediaBudgetExceeded,
 		broken: true,
 		retry: false
+	};
+	if (INCOMPLETE_TOOL_CALL_RE.test(text)) return {
+		message: copy.error.providerTurnFailed,
+		broken: false,
+		retry: now !== void 0,
+		resumeDelayMs: 0,
+		keepProcess: true
 	};
 	const checkpoint = /\bcontext summarization: checkpoint step \d+ failed\b/.test(text);
 	const broken = {
@@ -3937,6 +5146,11 @@ function classifyStructured(failure, reason, now, reached = false) {
 		verificationRequired: true,
 		...ver.url && { verificationUrl: ver.url }
 	};
+	if (isServerOverloadFault(text, name)) return {
+		message: copy.error.serverOverloaded,
+		broken: false,
+		retry: false
+	};
 	if (code === "429" || name === "RESOURCE_EXHAUSTED" || /(?<![A-Z_])(?:RESOURCE_EXHAUSTED|NON_RETRYABLE_QUOTA_EXCEEDED)\b/.test(text) || THIRD_PARTY_QUOTA_RE.test(text)) return quota();
 	if (checkpoint) return broken;
 	if (text.includes("failed to fetch BAIC admin controls: fetching BAIC config: context deadline exceeded")) return {
@@ -3955,25 +5169,41 @@ function classifyStructured(failure, reason, now, reached = false) {
 		broken: false,
 		retry: now !== void 0
 	};
-	if (STREAM_IDLE_TIMEOUT_RE.test(text)) return {
+	const httpStatus = hasHttpStatus(text, code, data);
+	if (!httpStatus && STREAM_IDLE_TIMEOUT_RE.test(text)) return {
 		message: copy.error.streamIdleTimeout,
 		broken: false,
-		retry: now !== void 0 && reached
+		retry: now !== void 0 && reached,
+		connectionLost: true
 	};
 	if (CERT_TRUST_RE.test(text)) return {
 		message: copy.error.tlsUntrusted,
 		broken: false,
 		retry: false
 	};
-	if (NETWORK_ISSUE_BANNER_RE.test(text) || TRANSPORT_ERROR_LINE_RE.test(text)) return {
+	if (!httpStatus && (NETWORK_ISSUE_BANNER_RE.test(text) || TRANSPORT_ERROR_LINE_RE.test(text))) return {
 		message: copy.error.networkError,
 		broken: false,
-		retry: now !== void 0 && reached
+		retry: now !== void 0 && reached,
+		connectionLost: true
 	};
 }
-function classifyErrorText(text, now, activeModel) {
+function classifyAcpRpcError(code, data, text = "", now, activeModel) {
+	if (code === -32003) {
+		const reset = parseIsoDateTime(fields(data)?.resetsAt) ?? (text ? resetTime(text, now) : void 0);
+		return {
+			message: text && THIRD_PARTY_QUOTA_RE.test(text) ? copy.error.thirdPartyUsageLimit(reset, now) : copy.error.usageLimit(reset, now),
+			broken: false,
+			retry: false,
+			quota: true,
+			keepProcess: true
+		};
+	}
+	return text ? classifyErrorText(text, now, activeModel, data) : void 0;
+}
+function classifyErrorText(text, now, activeModel, data) {
 	const failure = parseErrorText(text);
-	const structured = classifyStructured(failure, "", now);
+	const structured = classifyStructured(failure, "", now, false, data);
 	if (structured) return structured;
 	const message = providerFailureMessage(failure.detail ?? text);
 	if (isModelNotFoundError(text, activeModel, failure.code, failure.name)) return {
@@ -3986,19 +5216,27 @@ function classifyErrorText(text, now, activeModel) {
 	return {
 		message,
 		broken: false,
-		retry: false
+		retry: false,
+		...hasHttpStatus(text, failure.code, data) ? { connectionLost: false } : isConnectionLostMessage(text) ? { connectionLost: true } : {}
 	};
 }
-function turnFailure(reason, step, now, answered = false, activeModel) {
+function turnFailure(reason, step, now, answered = false, activeModel, completedPlannerResponse) {
 	const failure = readError(step);
 	const structured = classifyStructured(failure, reason, now, !!step?.reached);
 	if (structured) return structured;
 	if (step?.type !== 17) return;
 	const modelMissing = isModelNotFoundError(failure.text, activeModel, failure.code, failure.name);
+	const retry404 = failure.code === "404" && (step.reached || answered);
+	const plannerDone = Boolean(completedPlannerResponse ?? step.completedPlannerResponse);
+	const retry401 = failure.code === "401" && plannerDone;
+	const retry = !modelMissing && now !== void 0 && (retry404 || retry401);
+	const httpStatus = hasHttpStatus(failure.text, failure.code);
 	return {
 		message: providerFailureMessage(failure.detail ?? "") || copy.error.providerTurnFailed,
 		broken: false,
-		retry: !modelMissing && now !== void 0 && (failure.code === "404" && (step.reached || answered) || failure.code === "401" && step.reached),
+		retry,
+		...httpStatus ? { connectionLost: false } : isConnectionLostMessage(failure.text) ? { connectionLost: true } : {},
+		...retry && retry401 && { resumeDelayMs: AUTH_RESUME_DELAY_MS },
 		...modelMissing && activeModel && { modelUnavailable: activeModel.trim() }
 	};
 }
@@ -4074,8 +5312,108 @@ var MAX_STRAY_LINES = 100;
 var MAX_STDERR_CHARS = 2048;
 var MAX_STDERR_LINES = 10;
 var MAX_STDERR_LINE_CHARS = 512;
+var MAX_STDOUT_LINE_CHARS = 134217728;
+var OVERFLOW_HEAD_CHARS = 256;
 var OMITTED_STDERR_LINE = "[omitted long stderr line]";
 var WRITE_CHUNK_CHARS = 262144;
+function readJsonStringToken(text, start) {
+	let i = start + 1;
+	while (i < text.length) {
+		const ch = text[i];
+		if (ch === "\\") {
+			i += 2;
+			continue;
+		}
+		if (ch === "\"") try {
+			const value = JSON.parse(text.slice(start, i + 1));
+			return typeof value === "string" ? {
+				value,
+				next: i + 1
+			} : void 0;
+		} catch {
+			return;
+		}
+		i++;
+	}
+}
+function skipJsonValue(text, start) {
+	const ch = text[start];
+	if (ch === "\"") return readJsonStringToken(text, start)?.next;
+	if (ch === "{" || ch === "[") {
+		let depth = 0, quoted = false;
+		for (let i = start; i < text.length; i++) {
+			const c = text[i];
+			if (quoted) {
+				if (c === "\\") i++;
+				else if (c === "\"") quoted = false;
+			} else if (c === "\"") quoted = true;
+			else if (c === "{" || c === "[") depth++;
+			else if ((c === "}" || c === "]") && --depth === 0) return i + 1;
+		}
+		return;
+	}
+	let i = start;
+	while (i < text.length && text[i] !== "," && text[i] !== "}" && !/\s/.test(text[i])) i++;
+	return i > start && i < text.length ? i : void 0;
+}
+function sniffOverflowFrame(head) {
+	let i = 0;
+	while (i < head.length && /\s/.test(head[i])) i++;
+	if (head[i] !== "{") return { kind: "unknown" };
+	i++;
+	let foundId;
+	while (i < head.length) {
+		while (i < head.length && (/\s/.test(head[i]) || head[i] === ",")) i++;
+		if (i >= head.length || head[i] === "}") break;
+		if (head[i] !== "\"") break;
+		const key = readJsonStringToken(head, i);
+		if (!key) break;
+		i = key.next;
+		while (i < head.length && /\s/.test(head[i])) i++;
+		if (head[i] !== ":") break;
+		i++;
+		while (i < head.length && /\s/.test(head[i])) i++;
+		if (i >= head.length) break;
+		if (key.value === "method" || key.value === "params") return { kind: "notification" };
+		if (key.value === "id") {
+			if (head[i] === "\"") {
+				const str = readJsonStringToken(head, i);
+				if (!str) break;
+				foundId = str.value;
+				i = str.next;
+				continue;
+			}
+			const num = /^-?(?:0|[1-9]\d*)(?=[,\s}])/.exec(head.slice(i));
+			if (!num) break;
+			const parsed = Number(num[0]);
+			if (Number.isSafeInteger(parsed)) foundId = parsed;
+			i += num[0].length;
+			continue;
+		}
+		const next = skipJsonValue(head, i);
+		if (next === void 0) break;
+		i = next;
+	}
+	return foundId !== void 0 ? {
+		kind: "id",
+		id: foundId
+	} : { kind: "unknown" };
+}
+function awaitHold(hold, signal) {
+	if (signal.aborted) return Promise.resolve(false);
+	return new Promise((resolve, reject) => {
+		const onAbort = () => resolve(false);
+		signal.addEventListener("abort", onAbort, { once: true });
+		hold(signal).then((value) => {
+			signal.removeEventListener("abort", onAbort);
+			resolve(value);
+		}, (err) => {
+			signal.removeEventListener("abort", onAbort);
+			if (signal.aborted) resolve(false);
+			else reject(err);
+		});
+	});
+}
 async function* frameChunks(line, signal, submitted) {
 	for (let off = 0; off < line.length;) {
 		signal.throwIfAborted();
@@ -4126,7 +5464,7 @@ function verificationChallenge(error) {
 	if (ver) return new AccountVerificationRequired(ver.url);
 }
 var isSignInRequired = (e) => e instanceof SignInRequired || isNoBrowserError(e) || e instanceof AcpError && e.method !== "logout" && !verificationChallenge(e) && (e.code === -32e3 || AUTH_GRANT_RE.test(acpErrorText(e)));
-var isDiskFullError = (e) => e instanceof DiskFullError || (e instanceof ProcessExited ? !!classifyProcessExit(e.code, e.stderr) : e instanceof AcpError ? isDiskFullText(acpErrorText(e)) : isDiskFullText(e instanceof Error ? e.message : ""));
+var isDiskFullError = (e) => e instanceof DiskFullError || (e instanceof ProcessExited ? classifyProcessExit(e.code, e.stderr)?.message === copy.error.diskFull : e instanceof AcpError ? isDiskFullText(acpErrorText(e)) : isDiskFullText(e instanceof Error ? e.message : ""));
 var UNEXPECTED_EXIT_RE = /exited unexpectedly/i;
 function isCrashLogCandidate(e) {
 	return !isDiskFullError(e) && (e instanceof ProcessExited && e.code !== 0 || e instanceof AcpError && e.code === -32603 && UNEXPECTED_EXIT_RE.test(acpErrorText(e)));
@@ -4159,14 +5497,19 @@ function authFailure(error) {
 	return new AgyError(detail ? `${copy.error.authFailed} ${detail}` : copy.error.authFailed);
 }
 function createAcp(update, disconnected, requestChanged) {
-	const life = new AbortController(), requests = /* @__PURE__ */ new Map();
+	const life = new AbortController(), requests = /* @__PURE__ */ new Map(), inbound = /* @__PURE__ */ new Map();
 	const permitted = /* @__PURE__ */ new Map(), holds = /* @__PURE__ */ new Map(), open = /* @__PURE__ */ new Map();
 	let id = 0, launch, child, phase = "idle";
 	const isClosing = () => phase === "closing" || phase === "closed";
 	const isStopping = () => phase === "exiting_grace" || isClosing();
 	let ended = false, watchFailed = false, exitedPromise;
 	let exiting, exitFallback, releaseGrace;
-	let closing, writeQueue = Promise.resolve(), partial = [], stray = 0;
+	let closing, writeQueue = Promise.resolve(), stray = 0;
+	let stdoutLine = {
+		kind: "normal",
+		chunks: [],
+		chars: 0
+	};
 	let stderrLines = [], stderrChars = 0, stderrPending = "", stderrOverflow = false, stderrOverflowTail = "", preAbortStderr = "";
 	const stderrRedactor = createLineRedactor();
 	function pushStderrLine(line) {
@@ -4183,7 +5526,7 @@ function createAcp(update, disconnected, requestChanged) {
 	}
 	function commitPendingStderr() {
 		if (stderrOverflow) {
-			const tail = stderrOverflowTail;
+			const tail = stderrRedactor.sanitizeOverflowTail(stderrOverflowTail);
 			stderrPending = "";
 			stderrOverflow = false;
 			stderrOverflowTail = "";
@@ -4218,11 +5561,13 @@ function createAcp(update, disconnected, requestChanged) {
 	function appendStderrPiece(piece) {
 		if (!piece) return;
 		if (stderrOverflow) {
-			stderrOverflowTail = piece.length >= 96 ? piece.slice(-96) : stderrOverflowTail.slice(-(96 - piece.length)) + piece;
+			const next = piece.length >= 96 ? piece.slice(-96) : stderrOverflowTail.slice(-(96 - piece.length)) + piece;
+			stderrOverflowTail = stderrRedactor.sanitizeOverflowTail(next);
 			return;
 		}
 		if (stderrPending.length + piece.length > MAX_STDERR_LINE_CHARS) {
-			stderrOverflowTail = piece.length >= 96 ? piece.slice(-96) : stderrPending.slice(-(96 - piece.length)) + piece;
+			const next = piece.length >= 96 ? piece.slice(-96) : stderrPending.slice(-(96 - piece.length)) + piece;
+			stderrOverflowTail = stderrRedactor.sanitizeOverflowTail(next);
 			stderrPending = "";
 			stderrOverflow = true;
 		} else stderrPending += piece;
@@ -4249,14 +5594,56 @@ function createAcp(update, disconnected, requestChanged) {
 		});
 		return exitedPromise;
 	}
+	function rejectOverflowedRequest(head, fromSettle = false) {
+		const frame = sniffOverflowFrame(head);
+		if (frame.kind === "notification") return;
+		if (frame.kind === "id") {
+			const reqId = typeof frame.id === "number" ? frame.id : typeof frame.id === "string" && /^\d+$/.test(frame.id) ? Number(frame.id) : void 0;
+			if (reqId === void 0) return;
+			const req = requests.get(reqId);
+			if (!req) return;
+			requests.delete(reqId);
+			req.reject(new AgyError(copy.error.responseTooLarge));
+			return;
+		}
+		if (!fromSettle && requests.size > 0) closeQuietly("after an uncorrelatable oversized ACP response", new AgyError(copy.error.responseTooLarge));
+	}
+	function collectOverflowHead(segment) {
+		let head = "";
+		if (stdoutLine.kind === "normal") for (const c of stdoutLine.chunks) {
+			head += c.slice(0, OVERFLOW_HEAD_CHARS - head.length);
+			if (head.length >= OVERFLOW_HEAD_CHARS) break;
+		}
+		if (head.length < OVERFLOW_HEAD_CHARS) head += segment.slice(0, OVERFLOW_HEAD_CHARS - head.length);
+		return head;
+	}
+	function releaseInboundOpen(entry) {
+		if (!entry.counted) return;
+		entry.counted = false;
+		const count = open.get(entry.sid);
+		if (!count) return;
+		if (count === 1) open.delete(entry.sid);
+		else open.set(entry.sid, count - 1);
+		requestChanged?.(entry.sid, true);
+	}
 	function settle(reason) {
 		if (!life.signal.aborted) life.abort(reason);
+		if (stdoutLine.kind === "overflowing") rejectOverflowedRequest(stdoutLine.head, true);
+		stdoutLine = {
+			kind: "normal",
+			chunks: [],
+			chars: 0
+		};
+		for (const entry of inbound.values()) if (entry.phase === "pending") {
+			entry.phase = "cancelled";
+			entry.abort.abort(reason);
+		}
+		inbound.clear();
 		for (const r of requests.values()) r.reject(reason);
 		requests.clear();
 		permitted.clear();
 		holds.clear();
 		open.clear();
-		partial.length = 0;
 		stray = 0;
 	}
 	function finish(reason) {
@@ -4357,35 +5744,83 @@ function createAcp(update, disconnected, requestChanged) {
 		const { method, id: frameId, params = {} } = frame;
 		if (typeof method === "string") {
 			if (frameId == null) {
-				if (method === "session/update") update(params ?? {});
+				if (method === "session/update") {
+					update(params ?? {});
+					return;
+				}
+				if (method === "$/cancel_request" && params?.requestId !== void 0 && params?.requestId !== null) {
+					const entry = inbound.get(String(params.requestId));
+					if (entry && entry.phase === "pending") {
+						entry.phase = "cancelled";
+						inbound.delete(entry.key);
+						entry.abort.abort(new AgyError("Request cancelled"));
+						releaseInboundOpen(entry);
+						write(() => ({
+							id: entry.id,
+							error: {
+								code: -32800,
+								message: "Request cancelled"
+							}
+						})).catch(() => closeQuietly("after cancel_request reply failed"));
+					}
+				}
 				return;
 			}
+			const key = String(frameId);
 			if (method !== "session/request_permission") {
-				write(() => ({
+				const entry = {
+					key,
 					id: frameId,
-					error: {
-						code: -32601,
-						message: "Unsupported client method"
-					}
-				})).catch(() => closeQuietly("after unsupported method reply"));
+					sid: "",
+					abort: new AbortController(),
+					phase: "pending",
+					counted: false
+				};
+				inbound.set(key, entry);
+				write(() => {
+					if (entry.phase !== "pending") return;
+					entry.phase = "replied";
+					inbound.delete(key);
+					return {
+						id: frameId,
+						error: {
+							code: -32601,
+							message: "Unsupported client method"
+						}
+					};
+				}).finally(() => {
+					if (inbound.get(key) === entry) inbound.delete(key);
+				}).catch(() => closeQuietly("after unsupported method reply"));
 				return;
 			}
 			const sid = params?.sessionId, current = permitted.get(sid), hold = !current ? holds.get(sid) : void 0;
+			const entry = {
+				key,
+				id: frameId,
+				sid,
+				abort: new AbortController(),
+				phase: "pending",
+				counted: true
+			};
+			inbound.set(key, entry);
 			open.set(sid, (open.get(sid) ?? 0) + 1);
 			requestChanged?.(sid, false);
 			const answer = async () => {
-				const turn = hold ? await hold() ? permitted.get(sid) : void 0 : current;
-				return write(() => ({
-					id: frameId,
-					result: { outcome: turn && permitted.get(sid) === turn ? allow(params, turn) : { outcome: "cancelled" } }
-				}));
+				const turn = hold ? await awaitHold(hold, entry.abort.signal) ? permitted.get(sid) : void 0 : current;
+				if (entry.phase !== "pending") return;
+				return write(() => {
+					if (entry.phase !== "pending") return;
+					entry.phase = "replied";
+					inbound.delete(key);
+					return {
+						id: frameId,
+						result: { outcome: turn && permitted.get(sid) === turn ? allow(params, turn) : { outcome: "cancelled" } }
+					};
+				});
 			};
 			answer().finally(() => {
-				const count = open.get(sid);
-				if (!count) return;
-				if (count === 1) open.delete(sid);
-				else open.set(sid, count - 1);
-				requestChanged?.(sid, true);
+				if (inbound.get(key) === entry) inbound.delete(key);
+				releaseInboundOpen(entry);
 			}).catch(() => closeQuietly("after a permission reply failed"));
 			return;
 		}
@@ -4405,12 +5840,42 @@ function createAcp(update, disconnected, requestChanged) {
 		if (life.signal.aborted || isStopping()) return;
 		let start = 0;
 		for (let nl = chunk.indexOf("\n"); nl >= 0; nl = chunk.indexOf("\n", start)) {
+			if (stdoutLine.kind === "overflowing") {
+				const { head } = stdoutLine;
+				stdoutLine = {
+					kind: "normal",
+					chunks: [],
+					chars: 0
+				};
+				stray = 0;
+				start = nl + 1;
+				console.warn("Antigravity dropped an oversized ACP stdout line.");
+				rejectOverflowedRequest(head);
+				if (life.signal.aborted || isStopping()) return;
+				continue;
+			}
+			const segLen = nl - start;
+			if (stdoutLine.chars + segLen > MAX_STDOUT_LINE_CHARS) {
+				const head = collectOverflowHead(chunk.slice(start, Math.min(nl, start + OVERFLOW_HEAD_CHARS)));
+				stdoutLine = {
+					kind: "normal",
+					chunks: [],
+					chars: 0
+				};
+				stray = 0;
+				start = nl + 1;
+				console.warn("Antigravity dropped an oversized ACP stdout line.");
+				rejectOverflowedRequest(head);
+				if (life.signal.aborted || isStopping()) return;
+				continue;
+			}
 			let line;
-			if (partial.length === 0) line = chunk.slice(start, nl);
+			if (stdoutLine.chunks.length === 0) line = chunk.slice(start, nl);
 			else {
-				partial.push(chunk.slice(start, nl));
-				line = partial.join("");
-				partial.length = 0;
+				stdoutLine.chunks.push(chunk.slice(start, nl));
+				line = stdoutLine.chunks.join("");
+				stdoutLine.chunks.length = 0;
+				stdoutLine.chars = 0;
 			}
 			start = nl + 1;
 			if (!line || line.charCodeAt(0) !== 123 && !line.trim()) continue;
@@ -4433,7 +5898,17 @@ function createAcp(update, disconnected, requestChanged) {
 			dispatch(msg);
 			if (life.signal.aborted || isStopping()) return;
 		}
-		if (start < chunk.length) partial.push(chunk.slice(start));
+		if (start < chunk.length && stdoutLine.kind === "normal") {
+			const remLen = chunk.length - start;
+			if (stdoutLine.chars + remLen > MAX_STDOUT_LINE_CHARS) stdoutLine = {
+				kind: "overflowing",
+				head: collectOverflowHead(chunk.slice(start, Math.min(chunk.length, start + OVERFLOW_HEAD_CHARS)))
+			};
+			else {
+				stdoutLine.chunks.push(chunk.slice(start));
+				stdoutLine.chars += remLen;
+			}
+		}
 	}
 	async function call(method, params, signal, onWritten, beforeWrite) {
 		life.signal.throwIfAborted();
@@ -4596,9 +6071,13 @@ function createAcp(update, disconnected, requestChanged) {
 		},
 		hasOpenAgentRequests: (sid) => open.has(sid),
 		allowWhile(sid, signal) {
+			const prev = permitted.get(sid);
 			permitted.set(sid, signal);
 			return () => {
-				if (permitted.get(sid) === signal) permitted.delete(sid);
+				if (permitted.get(sid) === signal) {
+					if (prev && !prev.aborted) permitted.set(sid, prev);
+					else permitted.delete(sid);
+				}
 			};
 		},
 		disallow(sid) {
@@ -4616,7 +6095,23 @@ function createAcp(update, disconnected, requestChanged) {
 	};
 }
 // src/account.ts
+var AuthOfflineError = class extends AgyError {
+	constructor() {
+		super(copy.error.authOffline);
+	}
+};
+async function upgradeAuthOffline(setupFolder, folder, err, signal, helper = false) {
+	if (!setupFolder || !isSignInRequired(err) || signal?.aborted) return err;
+	const target = (helper ? "helper/" : "") + dataFolderPath(folder ?? { kind: "shared" });
+	const timeout = AbortSignal.timeout(2e3);
+	return isCrashLogKeyringNetworkError(await withSignal(setupFolder(`crash-log\n${target}\n`).catch(() => null), signal ? AbortSignal.any([signal, timeout]) : timeout).catch(() => null)) ? new AuthOfflineError() : err;
+}
 var SESSION_CLOSE_TIMEOUT_MS = 1e4;
+var MODELS_STALE_MS = 18e5;
+var SETUP_INACTIVITY_MS = 9e4;
+var SETUP_MAX_MS = 6e5;
+var BG_REFRESH_BACKOFF_MS = 6e4;
+var CONFIRM_PROBE_TIMEOUT_MS = 3e4;
 var SHELL_KEY_TTL_MS = 3e5;
 var empty$1 = Object.freeze({ models: [] });
 var trim$1 = (v) => typeof v === "string" ? v.trim() : "";
@@ -4667,12 +6162,22 @@ function choices(rows = []) {
 		label: r.name ?? r.value
 	}] : []));
 }
-async function setupCall(rpc, method, params, signal, beforeWrite) {
-	const timeout = new AbortController(), timer = setTimeout(() => timeout.abort(new SetupTimeoutError()), 9e4);
+async function setupCall(rpc, method, params, signal, beforeWrite, registerActivity) {
+	const timeout = new AbortController();
+	let inactivity;
+	let maxTimer;
+	const armInactivity = () => {
+		clearTimeout(inactivity);
+		inactivity = setTimeout(() => timeout.abort(new SetupTimeoutError()), SETUP_INACTIVITY_MS);
+	};
+	armInactivity();
+	const unregister = registerActivity ? (maxTimer = setTimeout(() => timeout.abort(new SetupTimeoutError()), SETUP_MAX_MS), registerActivity(armInactivity)) : void 0;
 	try {
 		return await rpc.call(method, params, signal ? AbortSignal.any([timeout.signal, signal]) : timeout.signal, void 0, beforeWrite);
 	} finally {
-		clearTimeout(timer);
+		clearTimeout(inactivity);
+		clearTimeout(maxTimer);
+		unregister?.();
 	}
 }
 var configs = (msg) => Array.isArray(msg.configOptions) ? msg.configOptions : [];
@@ -4689,6 +6194,7 @@ var catalog = (models, preferred) => {
 		defaultModel: sorted.find((m) => m.id === preferred)?.id
 	};
 };
+var ELIGIBILITY_RE = /Eligibility check failed:\s*([^\r\n]+)/i;
 var acpErrors = [
 	[/SUBSCRIPTION_REQUIRED/, "subscription"],
 	[/access_denied|denied access|cancelled/i, "notApproved"],
@@ -4711,22 +6217,28 @@ function failureFor(error, { kind, auth }) {
 	});
 	if (kind === "sign-out") return fail(localError(error) && SIGN_OUT_PASSTHROUGH.has(error.message) ? error.message : signOutFailed);
 	const exitFailure = error instanceof ProcessExited ? classifyProcessExit(error.code, error.stderr) : void 0;
+	const wrongArch = !exitFailure && isWrongArchError(error);
+	const permDenied = !exitFailure && !wrongArch && isPermissionDeniedError(error);
 	const mcpInit = isMcpInitFailure(error);
 	const acpText = error instanceof AcpError ? acpErrorText(error) : "";
-	const licenseDenied = !exitFailure && !mcpInit && !!acpText && isLicenseDeniedText(acpText);
+	const eligibility = acpText ? ELIGIBILITY_RE.exec(acpText)?.[1]?.trim() : void 0;
+	const licenseDenied = !exitFailure && !mcpInit && !eligibility && !!acpText && isLicenseDeniedText(acpText);
 	const diskFull = !exitFailure && !mcpInit && !licenseDenied && (isDiskFullError(error) || !!acpText && isDiskFullText(acpText));
 	const verification = !exitFailure && !diskFull ? verificationChallenge(error) : void 0;
 	if (kind === "refresh") {
 		if (verification) return fail(failure.verification, verification.url, true);
-		return fail(isSignInRequired(error) ? refreshSignIn : mcpInit ? copy.error.mcpServerInitFailed : exitFailure ? exitFailure.message : licenseDenied ? failure.licenseDenied : diskFull ? copy.error.diskFull : localError(error) ? error.message : refreshFailed);
+		return fail(isSignInRequired(error) ? refreshSignIn : mcpInit ? copy.error.mcpServerInitFailed : exitFailure ? exitFailure.message : wrongArch ? copy.error.wrongArchitecture : permDenied ? copy.error.permissionDenied : eligibility ? copy.error.eligibilityFailed(providerFailureMessage(eligibility)) : licenseDenied ? failure.licenseDenied : diskFull ? copy.error.diskFull : localError(error) ? error.message : refreshFailed);
 	}
 	const browser = usesBrowser(auth.method);
 	if (verification) return fail(failure.verification, verification.url, true);
 	if (localError(error)) return fail(error.message);
 	if (exitFailure) return fail(exitFailure.message);
+	if (wrongArch) return fail(copy.error.wrongArchitecture);
+	if (permDenied) return fail(copy.error.permissionDenied);
 	if (error instanceof ProcessExited) return fail(failure.exited(error.code));
 	if (error instanceof AcpError) {
 		if (mcpInit) return fail(copy.error.mcpServerInitFailed);
+		if (eligibility) return fail(copy.error.eligibilityFailed(providerFailureMessage(eligibility)));
 		if (licenseDenied) return fail(failure.licenseDenied);
 		if (diskFull) return fail(copy.error.diskFull);
 		const text = acpText;
@@ -4769,6 +6281,11 @@ function createAccount(host, store, dataFolders = false) {
 		return true;
 	};
 	let flow, fsOp = Promise.resolve(), keyRead, disposed = false, changes = 0, change = "credentials";
+	let bgRefresh = {
+		kind: "idle",
+		nextRetryAt: 0
+	};
+	let confirmProbe = { kind: "idle" };
 	let verificationSeq = 0, pendingVerification;
 	let cachedShellKey, shellKeyEpoch = 0;
 	let renewals = 0, handoffSeq = 0, ackedHandoffSeq = 0;
@@ -4820,6 +6337,14 @@ function createAccount(host, store, dataFolders = false) {
 		for (const [m, rows] of Object.entries(storedEfforts)) if (valid(rows) && rows.length) efforts.set(m, rows.map(choice));
 	}
 	const cached = scoped(STORAGE_KEYS.models);
+	let modelsRefreshedAt = typeof cached?.refreshedAt === "number" && Number.isFinite(cached.refreshedAt) ? cached.refreshedAt : 0;
+	let modelsVersion = typeof cached?.version === "string" && cached.version.trim() ? cached.version.trim() : void 0;
+	const saveModels = (auth, offered) => save(STORAGE_KEYS.models, {
+		auth,
+		...offered,
+		...modelsRefreshedAt > 0 && { refreshedAt: modelsRefreshedAt },
+		...modelsVersion && { version: modelsVersion }
+	});
 	const initialOffered = valid(cached?.models) && cached.models.length ? catalog(cached.models.map((m) => withEfforts(choice(m), valid(m.efforts) ? m.efforts : void 0)), cached.defaultModel) : empty$1;
 	recordEfforts(initialOffered.models);
 	let state = {
@@ -4861,6 +6386,8 @@ function createAccount(host, store, dataFolders = false) {
 	const reset = () => {
 		pendingVerification = void 0;
 		verified = false;
+		modelsRefreshedAt = 0;
+		modelsVersion = void 0;
 		efforts.clear();
 		for (const k of [
 			STORAGE_KEYS.signedIn,
@@ -4868,7 +6395,20 @@ function createAccount(host, store, dataFolders = false) {
 			STORAGE_KEYS.efforts
 		]) save(k);
 	};
+	const stopBgRefresh = () => {
+		if (bgRefresh.kind === "running") bgRefresh.controller.abort();
+		bgRefresh = {
+			kind: "idle",
+			nextRetryAt: 0
+		};
+	};
+	const stopConfirmProbe = () => {
+		if (confirmProbe.kind === "probing") confirmProbe.controller.abort();
+		confirmProbe = { kind: "idle" };
+	};
 	const stop = (retireLogout = true) => {
+		stopBgRefresh();
+		stopConfirmProbe();
 		const prev = flow;
 		flow = void 0;
 		if (retireLogout && prev?.phase === "logging-out") retireAfterLogout(prev, false);
@@ -4900,7 +6440,8 @@ function createAccount(host, store, dataFolders = false) {
 	const profile = (auth, plan, helper = false, signal) => serialize(() => runProfile(auth, plan, helper), signal);
 	const callShellKey = async () => {
 		try {
-			return await host.shellKey();
+			const raw = await host.shellKey();
+			return typeof raw === "string" ? raw.trim() : raw;
 		} catch {
 			return null;
 		}
@@ -5029,6 +6570,8 @@ function createAccount(host, store, dataFolders = false) {
 			host.initialized?.(hello.agentInfo?.version);
 			return await use(client, hello);
 		} catch (e) {
+			const offline = kind !== "sign-out" ? await upgradeAuthOffline(host.setupFolder?.bind(host), held?.folder ?? plan?.folder, e, signal, helper) : e;
+			if (offline !== e) throw offline;
 			throw await upgradeDiskFull(host.setupFolder?.bind(host), held?.folder ?? plan?.folder, e, signal, helper);
 		} finally {
 			signal.removeEventListener("abort", abort);
@@ -5063,7 +6606,7 @@ function createAccount(host, store, dataFolders = false) {
 			throw err;
 		}
 	}
-	async function fetchModels(active) {
+	async function fetchModels(active, silent = false) {
 		const cmd = host.setupFolder?.bind(host), folder = (await cmd?.("new\n").catch(() => null))?.replace(/\n$/, "");
 		if (!cmd || !folder?.startsWith("/") || folder.includes("\n")) throw new AgyError(copy.error.setupFolderFailed);
 		let sid, cleaned = false, delegated = false;
@@ -5090,7 +6633,7 @@ function createAccount(host, store, dataFolders = false) {
 				active.phase = "authenticated";
 				hint(active);
 				signal.throwIfAborted();
-				commit({ phase: "verifying" });
+				if (!silent) commit({ phase: "verifying" });
 				const opened = await setupCall(client, "session/new", {
 					cwd: folder,
 					mcpServers: []
@@ -5109,7 +6652,12 @@ function createAccount(host, store, dataFolders = false) {
 						}, signal));
 						if (modelConfig(next)?.currentValue === o.id) map.set(o.id, effortConfig(next));
 					}
-					return catalog(list.map((o) => withEfforts(o, map.get(o.id))), preferred);
+					const rawVer = hello.agentInfo?.version;
+					const version = acpVersion(rawVer) ?? (typeof rawVer === "string" && rawVer.trim() ? rawVer.trim() : void 0);
+					return {
+						offered: catalog(list.map((o) => withEfforts(o, map.get(o.id))), preferred),
+						version
+					};
 				} finally {
 					if (sid && hello.agentCapabilities?.sessionCapabilities?.close) await client.call("session/close", { sessionId: sid }, AbortSignal.timeout(SESSION_CLOSE_TIMEOUT_MS)).catch(() => void 0);
 				}
@@ -5130,8 +6678,10 @@ function createAccount(host, store, dataFolders = false) {
 			});
 			if (prior.length) await withSignal(Promise.all(prior), signal);
 			return serialize(() => rpc(active, async (client, hello) => {
-				const resolved = resolveAcpAuthMethod(auth.method, hello);
-				if (!resolved.ok) throw new AgyError(resolved.error);
+				if (auth.method === "oauth-personal") {
+					const ver = acpVersion(hello.agentInfo?.version);
+					if (!ver || compareSemver(ver, GOOGLE_ACCOUNT_MIN_VERSION) < 0) throw new AgyError(copy.error.googleAuthOutdated);
+				}
 				if (!hello.agentCapabilities?.auth?.logout) throw new AgyError(copy.signIn.logoutUnsupported);
 				await performLogout(active, client);
 				reset();
@@ -5150,7 +6700,7 @@ function createAccount(host, store, dataFolders = false) {
 			error: void 0
 		});
 		try {
-			const offered = await fetchModels(active);
+			const { offered, version } = await fetchModels(active);
 			signal.throwIfAborted();
 			const wasVerified = verified;
 			if (kind === "sign-in") {
@@ -5158,14 +6708,13 @@ function createAccount(host, store, dataFolders = false) {
 				pendingVerification = void 0;
 			} else if (pendingVerification && pendingVerification.seq <= active.verificationAtStart) pendingVerification = void 0;
 			verified = true;
+			modelsRefreshedAt = Date.now();
+			if (version) modelsVersion = version;
 			if (kind === "sign-in" || !wasVerified) renewals++;
 			save(STORAGE_KEYS.signedIn, auth);
 			recordEfforts(offered.models);
 			persistEfforts(auth);
-			save(STORAGE_KEYS.models, {
-				auth,
-				...offered
-			});
+			saveModels(auth, offered);
 			if (flow === active) {
 				active.hint = void 0;
 				flow = void 0;
@@ -5189,6 +6738,134 @@ function createAccount(host, store, dataFolders = false) {
 				} else save(STORAGE_KEYS.signedIn);
 			}
 			throw e;
+		}
+	}
+	function refreshIfStale(agyVersion) {
+		if (disposed || !verified || state.phase !== "signed-in" || flow || bgRefresh.kind === "running") return;
+		const ver = typeof agyVersion === "string" ? (acpVersion(agyVersion) ?? agyVersion.trim()) || void 0 : void 0;
+		const now = Date.now();
+		const versionChanged = !!ver && ver !== modelsVersion;
+		if (!(!modelsRefreshedAt || now - modelsRefreshedAt >= MODELS_STALE_MS || versionChanged) || !versionChanged && now < bgRefresh.nextRetryAt) return;
+		const controller = new AbortController(), deadline = new AbortController();
+		const auth = state.auth, startGen = changes;
+		const bgFlow = {
+			kind: "refresh",
+			auth,
+			stop: controller,
+			signal: AbortSignal.any([controller.signal, deadline.signal]),
+			phase: "starting",
+			startGeneration: startGen,
+			verificationAtStart: verificationSeq,
+			retiredLogout: false
+		};
+		const timer = setTimeout(() => deadline.abort(new AgyError(copy.signIn.timeout.refresh)), 9e4);
+		let failedBg = false;
+		const finishBgRefresh = () => {
+			clearTimeout(timer);
+			if (bgRefresh.kind === "running" && bgRefresh.controller === controller) bgRefresh = {
+				kind: "idle",
+				nextRetryAt: failedBg ? Date.now() + BG_REFRESH_BACKOFF_MS : 0
+			};
+		};
+		const done = (async () => {
+			try {
+				const { offered, version } = await fetchModels(bgFlow, true);
+				if (disposed || bgFlow.signal.aborted || !verified || state.phase !== "signed-in" || !same(auth, state.auth) || changes !== startGen) return;
+				modelsRefreshedAt = Date.now();
+				if (version ?? ver) modelsVersion = version ?? ver;
+				recordEfforts(offered.models);
+				persistEfforts(auth);
+				saveModels(auth, offered);
+				if (!sameOffered(offered, state.offered)) commit({ offered });
+			} catch {
+				failedBg = true;
+			} finally {
+				finishBgRefresh();
+			}
+		})();
+		bgRefresh = {
+			kind: "running",
+			controller,
+			done
+		};
+		inFlight.add(done);
+		done.finally(() => inFlight.delete(done));
+	}
+	async function confirmSignedOut(gen, signal) {
+		if (disposed || !verified || gen !== changes || flow?.kind === "sign-in" || flow?.kind === "sign-out" || signal?.aborted) return "inconclusive";
+		let entry;
+		if (confirmProbe.kind === "probing" && confirmProbe.generation === gen) {
+			entry = confirmProbe;
+			entry.waiters++;
+		} else {
+			stopConfirmProbe();
+			const controller = new AbortController(), deadline = new AbortController();
+			const probeSignal = AbortSignal.any([controller.signal, deadline.signal]);
+			const auth = state.auth;
+			const timer = setTimeout(() => deadline.abort(new SetupTimeoutError()), CONFIRM_PROBE_TIMEOUT_MS);
+			const promise = (async () => {
+				const client = createAcp(() => {}, () => {});
+				const plan = folders?.account("refresh", auth.method);
+				const path = folderKey(plan, true);
+				const held = plan ? {
+					folder: plan.folder,
+					bound: new Set(plan.bound)
+				} : void 0;
+				const onAbort = () => {
+					client.close().catch(() => console.warn("Antigravity could not close sign-out confirmation connection."));
+				};
+				probeSignal.addEventListener("abort", onAbort, { once: true });
+				try {
+					const cfg = await launch(auth, probeSignal, {
+						plan,
+						helper: true
+					});
+					const hello = await withSignal(client.start(host.spawn, "~", cfg), probeSignal);
+					host.initialized?.(hello.agentInfo?.version);
+					const resolved = resolveAcpAuthMethod(auth.method, hello);
+					if (!resolved.ok) return "inconclusive";
+					await setupCall(client, "authenticate", { methodId: resolved.methodId }, probeSignal);
+					return "signed-in";
+				} catch (e) {
+					if (probeSignal.aborted || disposed || gen !== changes) return "inconclusive";
+					if (await upgradeAuthOffline(host.setupFolder?.bind(host), held?.folder ?? plan?.folder, e, probeSignal, true) instanceof AuthOfflineError) return "offline";
+					return isSignInRequired(e) ? "signed-out" : "inconclusive";
+				} finally {
+					clearTimeout(timer);
+					probeSignal.removeEventListener("abort", onAbort);
+					await client.close().catch(() => void 0);
+					if (!client.childExited && client.pendingExit) reserveExit(path, client, () => {
+						if (held) release(held);
+					}, shouldReleaseFolder(held));
+					else if (held) await release(held);
+					if (confirmProbe.kind === "probing" && confirmProbe.controller === controller) confirmProbe = { kind: "idle" };
+				}
+			})();
+			entry = {
+				kind: "probing",
+				generation: gen,
+				controller,
+				waiters: 1,
+				promise
+			};
+			confirmProbe = entry;
+			const settled = promise.then(() => void 0, () => void 0);
+			inFlight.add(settled);
+			settled.finally(() => inFlight.delete(settled));
+		}
+		let dropped = false;
+		const drop = () => {
+			if (dropped) return;
+			dropped = true;
+			entry.waiters = Math.max(0, entry.waiters - 1);
+			if (entry.waiters === 0) entry.controller.abort();
+		};
+		signal?.addEventListener("abort", drop, { once: true });
+		try {
+			return signal ? await withSignal(entry.promise, signal).catch(() => "inconclusive") : await entry.promise;
+		} finally {
+			signal?.removeEventListener("abort", drop);
+			drop();
 		}
 	}
 	async function begin(kind) {
@@ -5336,6 +7013,8 @@ function createAccount(host, store, dataFolders = false) {
 		},
 		invalidate: (gen) => {
 			if (gen !== changes || !verified) return false;
+			stopBgRefresh();
+			stopConfirmProbe();
 			clearShellKeyCache();
 			pendingVerification = void 0;
 			verified = false;
@@ -5347,6 +7026,8 @@ function createAccount(host, store, dataFolders = false) {
 			} : {});
 			return true;
 		},
+		confirmSignedOut,
+		refreshIfStale,
 		noteVerification: (gen, url) => {
 			if (disposed || gen !== changes || !verified) return;
 			const next = url ? { url } : {};
@@ -5368,23 +7049,20 @@ function createAccount(host, store, dataFolders = false) {
 			if (!list.length) return;
 			const found = effortConfig(options), cur = model?.currentValue, prev = state.offered;
 			let updated = false;
-			if (typeof cur === "string") {
-				if (found.length && !sameChoices(found, efforts.get(cur))) {
-					efforts.set(cur, found);
-					updated = true;
-				} else if (!found.length && list.some((o) => o.id === cur)) updated = efforts.delete(cur);
+			if (typeof cur === "string" && found.length && !sameChoices(found, efforts.get(cur))) {
+				efforts.set(cur, found);
+				updated = true;
 			}
-			const merged = /* @__PURE__ */ new Map();
-			for (const p of prev.models) merged.set(p.id, withEfforts(choice(p), p.efforts ?? efforts.get(p.id)));
-			for (const o of list) merged.set(o.id, withEfforts(o, o.id === cur ? found : merged.get(o.id)?.efforts ?? efforts.get(o.id)));
-			const offered = catalog([...merged.values()], fallback ?? prev.defaultModel);
+			const prevById = /* @__PURE__ */ new Map();
+			for (const p of prev.models) prevById.set(p.id, p);
+			const offered = catalog(list.map((o) => {
+				const preserved = prevById.get(o.id)?.efforts ?? efforts.get(o.id);
+				return withEfforts(o, o.id === cur && found.length ? found : preserved);
+			}), fallback ?? prev.defaultModel);
 			const changed = !sameOffered(offered, prev);
 			if (updated || changed) persistEfforts(auth);
 			if (changed) {
-				save(STORAGE_KEYS.models, {
-					auth,
-					...offered
-				});
+				saveModels(auth, offered);
 				commit({ offered });
 			}
 		},
@@ -5602,16 +7280,22 @@ function pathsFrom({ locations, content, rawInput, rawOutput }) {
 		const ri = fields(rawInput);
 		if (ri) {
 			add(ri.path);
+			add(ri.Path);
 			add(ri.filePath);
 			add(ri.file_path);
+			add(ri.AbsolutePath);
+			add(ri.TargetFile);
 		}
 	}
 	if (seen.size < 20) {
 		const ro = fields(rawOutput);
 		if (ro) {
 			add(ro.path);
+			add(ro.Path);
 			add(ro.filePath);
 			add(ro.file_path);
+			add(ro.AbsolutePath);
+			add(ro.TargetFile);
 		}
 	}
 	if (seen.size) return [...seen];
@@ -5657,6 +7341,198 @@ function presentation(step, name, title, kind, previous, command, data, external
 	const id = name ?? title;
 	return { title: id && !specific ? humanizeToolName(id) : void 0 };
 }
+var LEAK_MARKER = "The following is a <SYSTEM_MESSAGE>";
+var LEAK_CLOSE = "</SYSTEM_MESSAGE>";
+var LEAK_INNER_TAG = "<SYSTEM_MESSAGE>";
+var LEAK_MAX_BUF = 65536;
+var LEAK_OPENERS_WITH_NL = [
+	"\r\nuser\r\n" + LEAK_MARKER,
+	"\r\nuser\n" + LEAK_MARKER,
+	"\nuser\r\n" + LEAK_MARKER,
+	"\nuser\n" + LEAK_MARKER
+];
+var LEAK_OPENERS_START = ["user\r\n" + LEAK_MARKER, "user\n" + LEAK_MARKER];
+var LEAK_MAX_OPENER = LEAK_OPENERS_WITH_NL[0].length;
+function extractLeakedDescription(body) {
+	const inner = body.indexOf(LEAK_INNER_TAG);
+	const raw = (inner >= 0 ? body.slice(inner + 16) : body).trim();
+	if (!raw) return "";
+	if (raw.startsWith("[Message]")) {
+		const contentAt = raw.indexOf(" content=");
+		if (contentAt >= 0) return raw.slice(contentAt + 9).trim();
+	}
+	return raw;
+}
+function findLeakOpener(text, from, allowStart) {
+	let cursor = from;
+	for (;;) {
+		const markerAt = text.indexOf(LEAK_MARKER, cursor);
+		if (markerAt < 0) return;
+		let uEnd = markerAt;
+		if (uEnd > from && text.charCodeAt(uEnd - 1) === 10) {
+			uEnd--;
+			if (uEnd > from && text.charCodeAt(uEnd - 1) === 13) uEnd--;
+			const uStart = uEnd - 4;
+			if (uStart >= from && text.slice(uStart, uEnd) === "user") {
+				if (uStart === from && allowStart) return {
+					start: uStart,
+					end: markerAt + 35
+				};
+				if (uStart > from && text.charCodeAt(uStart - 1) === 10) return {
+					start: uStart - 1 > from && text.charCodeAt(uStart - 2) === 13 ? uStart - 2 : uStart - 1,
+					end: markerAt + 35
+				};
+			}
+		}
+		cursor = markerAt + 1;
+	}
+}
+function partialLeakPrefixAt(text, allowStart) {
+	const min = Math.max(0, text.length - (LEAK_MAX_OPENER - 1));
+	for (let i = min; i < text.length; i++) {
+		const ch = text.charCodeAt(i);
+		const openers = i === 0 && allowStart ? ch === 10 || ch === 13 ? LEAK_OPENERS_WITH_NL : LEAK_OPENERS_START : ch === 10 || ch === 13 ? LEAK_OPENERS_WITH_NL : void 0;
+		if (!openers) continue;
+		const suffix = text.slice(i);
+		if (openers.some((op) => suffix.length < op.length && op.startsWith(suffix))) return i;
+	}
+	return -1;
+}
+var createLeakScanner = () => ({
+	mode: "text",
+	held: "",
+	heldBlank: false,
+	atStart: true,
+	afterLeak: false
+});
+function stepLeakScanner(initial, chunk, at, openText, onText, onNotice, maxBuf = LEAK_MAX_BUF) {
+	let state = initial, rest = chunk, emitted = false;
+	while (rest.length > 0) {
+		if (state.mode === "block") {
+			const probe = state.tail + rest;
+			const closeAt = probe.indexOf(LEAK_CLOSE);
+			if (closeAt < 0) {
+				if (state.buf.length < maxBuf) state.buf += rest.slice(0, maxBuf - state.buf.length);
+				state.total += rest.length;
+				state.tail = probe.slice(-16);
+				rest = "";
+				break;
+			}
+			const addLen = closeAt - state.tail.length;
+			if (addLen < 0) {
+				const keep = state.total + addLen;
+				if (keep < state.buf.length) state.buf = state.buf.slice(0, Math.max(0, keep));
+			} else if (addLen > 0 && state.buf.length < maxBuf) state.buf += rest.slice(0, Math.min(addLen, maxBuf - state.buf.length));
+			if (onNotice?.(state.buf, state.at)) emitted = true;
+			rest = probe.slice(closeAt + 17);
+			state = {
+				mode: "text",
+				held: "",
+				heldBlank: false,
+				atStart: true,
+				afterLeak: true
+			};
+			continue;
+		}
+		const { held, heldBlank, atStart, afterLeak } = state;
+		const combined = held + rest;
+		rest = "";
+		const open = findLeakOpener(combined, 0, atStart);
+		if (open) {
+			if (open.start > 0) {
+				if (onText(heldBlank && !openText() ? combined.slice(Math.min(held.length, open.start), open.start) : combined.slice(0, open.start), afterLeak)) emitted = true;
+			}
+			state = {
+				mode: "block",
+				buf: "",
+				total: 0,
+				tail: "",
+				at
+			};
+			rest = combined.slice(open.end);
+			continue;
+		}
+		const partialAt = partialLeakPrefixAt(combined, atStart);
+		if (partialAt < 0) {
+			const out = heldBlank && !openText() ? combined.slice(held.length) : combined;
+			if (onText(out, afterLeak)) emitted = true;
+			state = {
+				mode: "text",
+				held: "",
+				heldBlank: false,
+				atStart: !openText() && atStart && !out.trim(),
+				afterLeak: afterLeak && !out.trim()
+			};
+			break;
+		}
+		if (partialAt > 0) {
+			const before = heldBlank && !openText() ? combined.slice(Math.min(held.length, partialAt), partialAt) : combined.slice(0, partialAt);
+			if (onText(before, afterLeak)) emitted = true;
+			const tail = combined.slice(partialAt);
+			const blank = !openText() && !tail.trim();
+			state = {
+				mode: "text",
+				held: tail,
+				heldBlank: blank,
+				atStart: blank && atStart,
+				afterLeak: afterLeak && !before.trim()
+			};
+		} else state = {
+			mode: "text",
+			held: combined,
+			heldBlank: !openText() && !combined.trim(),
+			atStart,
+			afterLeak
+		};
+	}
+	return {
+		state,
+		emitted
+	};
+}
+var leakScanners = /* @__PURE__ */ new WeakMap();
+var hasOpenText = (steps) => {
+	const prev = steps.at(-1);
+	return prev?.kind === "text" && !prev.posted;
+};
+function pushMessageText(steps, chunk, at, stripLeadingNl) {
+	if (!chunk) return false;
+	const prev = steps.at(-1);
+	if (prev?.kind === "text" && !prev.posted) {
+		prev.text += chunk;
+		return true;
+	}
+	const normalized = stripLeadingNl ? chunk.replace(/^(?:\r?\n)+/, "") : chunk;
+	if (!normalized.trim()) return false;
+	steps.push({
+		kind: "text",
+		text: normalized,
+		at
+	});
+	return true;
+}
+function pushLeakedNotice(steps, body, at) {
+	const desc = extractLeakedDescription(body);
+	const item = notice("info", copy.activity.systemMessage, desc || void 0, at);
+	if (!item) return false;
+	steps.push(item);
+	return true;
+}
+function feedLeakScanner(turn, chunk, at) {
+	const { state, emitted } = stepLeakScanner(leakScanners.get(turn) ?? createLeakScanner(), chunk, at, () => hasOpenText(turn.steps), (text, stripLeadingNl) => pushMessageText(turn.steps, text, at, stripLeadingNl), (body, noticeAt) => pushLeakedNotice(turn.steps, body, noticeAt));
+	leakScanners.set(turn, state);
+	return emitted;
+}
+function flushLeakScanner(turn, at, drop = false) {
+	const state = leakScanners.get(turn);
+	if (!state) return false;
+	let emitted = false;
+	if (state.mode === "block") emitted = pushLeakedNotice(turn.steps, state.buf, state.at);
+	else if (state.held && !(state.heldBlank && !hasOpenText(turn.steps))) emitted = pushMessageText(turn.steps, state.held, at, state.afterLeak);
+	if (drop) leakScanners.delete(turn);
+	else leakScanners.set(turn, createLeakScanner());
+	return emitted;
+}
 var stepMeta = /* @__PURE__ */ new WeakMap();
 var metaFor = (step) => {
 	let meta = stepMeta.get(step);
@@ -5674,13 +7550,14 @@ var terminalStatus = {
 	unknown: "cancelled"
 };
 var isActiveTool = (s) => s.kind === "tool" && (s.status === "pending" || s.status === "in_progress" || s.status === "running");
-function terminalizeSteps(turn, outcome, at, terminalizeSubagents = false) {
+function terminalizeSteps(turn, outcome, at, terminalizeSubagents = false, keepCommands = false) {
 	const status = terminalStatus[outcome];
 	for (const s of turn.steps) {
 		if (!isActiveTool(s)) continue;
 		const meta = stepMeta.get(s), isMcp = !!(s.mcp || meta?.proxied);
 		if (outcome === "done" && !isMcp && (s.subagent || s.swarm || s.toolKind === "execute" || meta?.longRunning || meta?.question)) continue;
 		if ((outcome === "stopped" || outcome === "failed") && !terminalizeSubagents && !isMcp && (s.subagent || s.swarm)) continue;
+		if (outcome === "failed" && keepCommands && !isMcp && s.toolKind === "execute") continue;
 		s.status = status;
 		if (at !== void 0) s.completedAt ??= at;
 	}
@@ -5689,12 +7566,14 @@ var planSteps = /* @__PURE__ */ new WeakMap();
 var settledJson = /* @__PURE__ */ new WeakMap();
 function append(turn, tools, data, at) {
 	const { sessionUpdate: kind, content, rawInput } = data, { steps } = turn;
-	const get = (id, name) => {
+	const get = (id, name, fresh = false) => {
 		let step = tools.get(id);
-		if (!step) {
+		if (!step || fresh && settled$1.has(step.status)) {
+			const occ = step ? (step.occ ?? 0) + 1 : void 0;
 			step = {
 				kind: "tool",
 				id,
+				...occ !== void 0 && { occ },
 				name,
 				status: "pending",
 				at
@@ -5704,12 +7583,17 @@ function append(turn, tools, data, at) {
 		}
 		return step;
 	};
-	if (kind === "agent_thought_chunk" || kind === "agent_message_chunk") {
+	if (kind === "agent_message_chunk") {
 		if (!isText(content) || !content.text) return false;
-		const type = kind === "agent_thought_chunk" ? "thought" : "text", prev = steps.at(-1);
-		if (prev?.kind === type && !("posted" in prev && prev.posted)) prev.text += content.text;
+		return feedLeakScanner(turn, content.text, at);
+	}
+	if (kind === "agent_thought_chunk") {
+		if (!isText(content) || !content.text) return false;
+		flushLeakScanner(turn, at);
+		const prev = steps.at(-1);
+		if (prev?.kind === "thought") prev.text += content.text;
 		else if (content.text.trim()) steps.push({
-			kind: type,
+			kind: "thought",
 			text: content.text,
 			at
 		});
@@ -5725,6 +7609,7 @@ function append(turn, tools, data, at) {
 		return true;
 	}
 	if (kind === "notice") {
+		flushLeakScanner(turn, at);
 		const item = notice(data.severity, data.title, data.description, at);
 		if (!item) return false;
 		steps.push(item);
@@ -5732,6 +7617,7 @@ function append(turn, tools, data, at) {
 	}
 	if (kind === "plan" || kind === "plan_update") {
 		if (!Array.isArray(data.entries)) return false;
+		flushLeakScanner(turn, at);
 		const entries = data.entries.flatMap((r) => {
 			const c = r && typeof r === "object" ? bound(r.content, 1024) : "";
 			return c ? [{
@@ -5758,6 +7644,7 @@ function append(turn, tools, data, at) {
 	}
 	if (kind === "compaction_update" || kind === "compaction_summary_chunk") {
 		if (typeof data.compactionId !== "string" || !data.compactionId) return false;
+		flushLeakScanner(turn, at);
 		const step = get("compaction:" + data.compactionId, copy.activity.compaction);
 		if (kind === "compaction_summary_chunk") {
 			step.status = "in_progress";
@@ -5772,12 +7659,15 @@ function append(turn, tools, data, at) {
 		return true;
 	}
 	if (kind !== "tool_call" && kind !== "tool_call_update" || typeof data.toolCallId !== "string" || !data.toolCallId) return false;
-	const step = get(data.toolCallId, copy.activity.tool);
+	flushLeakScanner(turn, at);
+	const step = get(data.toolCallId, copy.activity.tool, kind === "tool_call");
 	const name = trim(data.name), title = trim(data.title), rawKind = trim(data.kind);
 	const command = extractCommandTitle(rawInput, data.rawOutput), previous = step.toolKind;
 	const inferred = rawKind ?? previous ?? (command ? "execute" : exactToolKind(name ?? title ?? ""));
 	if (inferred) step.toolKind = inferred;
 	const meta = metaFor(step);
+	if (name) meta.toolName = name;
+	else if (!meta.toolName && title) meta.toolName = title;
 	if (data._meta?.is_mcp_tool_call === true) step.mcp = true;
 	if (isProxiedMcpTool(name, title) || typeof rawInput?.ServerName === "string" && rawInput.ServerName.trim() && typeof rawInput?.ToolName === "string" && rawInput.ToolName.trim()) meta.proxied = true;
 	const externalMcp = !!(step.mcp || meta.proxied);
@@ -5810,7 +7700,14 @@ function append(turn, tools, data, at) {
 	if (paths?.length) step.paths = paths;
 	else if (paths) delete step.paths;
 	const parsed = Array.isArray(content) && content.length ? renderContent(content) : void 0;
-	if (parsed?.diffs.length) step.diffs = parsed.diffs;
+	if (parsed?.diffs.length) {
+		step.diffs = parsed.diffs;
+		meta.nativeDiffs = true;
+	} else if (!meta.nativeDiffs && rawInput !== void 0) {
+		const toolName = name ?? meta.toolName ?? title ?? "";
+		const fallback = extractToolDiffs(toolName, rawInput) ?? (!externalMcp && step.toolKind === "edit" ? extractToolDiffs(/^write\b/i.test(toolName) || fields(rawInput)?.EmptyFile === true ? "write_file" : "edit_file", rawInput) : void 0);
+		if (fallback?.length) step.diffs = fallback;
+	}
 	const result = displayOutput(data, step.toolKind, parsed?.output);
 	if (result) {
 		step.result = result.text;
@@ -6384,6 +8281,7 @@ function createActivity(store) {
 				if (!turn || event.type !== "notice" && turn.outcome !== "working") return;
 				switch (event.type) {
 					case "notice": {
+						flushLeakScanner(turn, at);
 						const step = notice(event.severity, event.title, event.description, at);
 						if (!step) return;
 						turn.steps.push(step);
@@ -6401,6 +8299,7 @@ function createActivity(store) {
 						if (!append(turn, tools.get(turn), event.data, at)) return;
 						break;
 					case "steer":
+						flushLeakScanner(turn, at);
 						turn.steps.push({
 							kind: "asked",
 							text: event.asked,
@@ -6410,6 +8309,7 @@ function createActivity(store) {
 						});
 						break;
 					case "posted": {
+						flushLeakScanner(turn, at);
 						const text = event.text.trim(), last = turn.steps.at(-1);
 						if (!text) return;
 						if (last?.kind === "text" && !last.posted && last.text.trim() === text) {
@@ -6425,7 +8325,8 @@ function createActivity(store) {
 						break;
 					}
 					case "finish": {
-						terminalizeSteps(turn, event.outcome, at, event.terminalizeSubagents === true);
+						flushLeakScanner(turn, at, true);
+						terminalizeSteps(turn, event.outcome, at, event.terminalizeSubagents === true, event.keepCommands === true);
 						turn.outcome = event.outcome;
 						turn.endedAt = at;
 						const error = bound(event.error, 4096);
@@ -6572,7 +8473,7 @@ function prompt(id, at, text, row, steer, resolve) {
 		steer
 	};
 }
-function item(scope, time, step, index, resolve, children, childrenLabel) {
+function item(scope, time, step, index, resolve, children, childrenLabel, seenToolIds) {
 	const id = join(scope, index), at = step.at ?? time;
 	switch (step.kind) {
 		case "asked": return prompt(id, at, step.text, step, true, resolve);
@@ -6609,7 +8510,17 @@ function item(scope, time, step, index, resolve, children, childrenLabel) {
 			};
 		}
 		case "tool": {
-			const toolId = join(scope, "tool", step.id), { diffs = [], paths = [], input = "", result = "" } = step;
+			let toolId = step.occ !== void 0 ? join(scope, "tool", step.id, step.occ) : join(scope, "tool", step.id);
+			if (seenToolIds) {
+				if (seenToolIds.has(toolId)) {
+					let dup = 1;
+					while (seenToolIds.has(join(toolId, dup))) dup++;
+					toolId = join(toolId, dup);
+				}
+				seenToolIds.add(toolId);
+			}
+			const childSeen = children?.length ? /* @__PURE__ */ new Set() : void 0;
+			const { diffs = [], paths = [], input = "", result = "" } = step;
 			return {
 				id: toolId,
 				at,
@@ -6625,7 +8536,7 @@ function item(scope, time, step, index, resolve, children, childrenLabel) {
 				...step.at !== void 0 && step.completedAt !== void 0 && step.completedAt >= step.at && { completedAt: step.completedAt },
 				truncated: step.outputCut === true || hasShortened(input, result, paths, diffs),
 				...children?.length && {
-					children: children.map((c, i) => item(toolId, at, c, i, resolve)),
+					children: children.map((c, i) => item(toolId, at, c, i, resolve, void 0, void 0, childSeen)),
 					...childrenLabel && { childrenLabel }
 				}
 			};
@@ -6641,7 +8552,8 @@ function project(shown, start, children, resolve) {
 		const triggers = new Set(turn.eventId ? [turn.eventId] : []), extras = turn.nativeSessionId ? children.get(turn.nativeSessionId) : void 0;
 		const steps = visible(turn.steps), used = /* @__PURE__ */ new Set();
 		let lastSwarm;
-		for (const s of steps) if (s.kind === "tool" && swarm(s)) lastSwarm = s.id;
+		for (const s of steps) if (s.kind === "tool" && swarm(s)) lastSwarm = s;
+		const seenToolIds = /* @__PURE__ */ new Set();
 		const items = [prompt(join(turn.id, "prompt"), turn.at, turn.asked, turn, false, resolve)];
 		for (const [i, step] of steps.entries()) {
 			if (step.kind === "asked" && step.eventId) triggers.add(step.eventId);
@@ -6652,12 +8564,12 @@ function project(shown, start, children, resolve) {
 					if (c.kind === "tool") used.add(c.id);
 					nested.push(c);
 				}
-				if (step.id === lastSwarm) {
+				if (step === lastSwarm) {
 					for (const c of extras.swarm ?? []) if (!hideNotice(c) && (c.kind !== "tool" || !used.has(c.id))) nested.push(c);
 				}
 				label = swarm(step) ? "Swarm activity" : copy.activity.childSteps;
 			}
-			items.push(item(turn.id, turn.at, step, i, resolve, nested, label));
+			items.push(item(turn.id, turn.at, step, i, resolve, nested, label, seenToolIds));
 		}
 		return {
 			turnId: turn.id,
@@ -7192,7 +9104,7 @@ function normalizeHookTool(rawName, rawArgs) {
 		const proxied = proxiedBuzzCall(args);
 		if (proxied) {
 			const innerTool = str$1(args.ToolName).trim();
-			const rawInner = fields(args.Arguments) ?? {};
+			const rawInner = fields(unwrapQuotedKeys(args.Arguments)) ?? {};
 			const rewrite = innerTool === "tool_call" && proxied.tool !== "tool_call" ? {
 				kind: "proxied_tool_call",
 				outer: rawInner
@@ -7218,7 +9130,16 @@ function normalizeHookTool(rawName, rawArgs) {
 	}
 	const buzz = namedBuzzCall(name, args);
 	if (buzz) {
-		const rewrite = TOOL_CALL_SUFFIX_RE.test(name) && buzz.tool !== "tool_call" ? { kind: "tool_call" } : { kind: "direct" };
+		const wrapped = TOOL_CALL_SUFFIX_RE.test(name) && buzz.tool !== "tool_call";
+		const canonicalTop = fields(unwrapQuotedKeys(args));
+		const locked = !!canonicalTop && Object.keys(args).some((k) => !Object.hasOwn(canonicalTop, k));
+		const rewrite = wrapped ? {
+			kind: "tool_call",
+			...locked && { locked: true }
+		} : {
+			kind: "direct",
+			...locked && { locked: true }
+		};
 		return {
 			toolName: `mcp__buzz__${buzz.tool}`,
 			toolInput: stripToolSummary(fields(buzz.input) ?? {}),
@@ -7270,7 +9191,7 @@ function interpretUserPromptSubmit(output) {
 	};
 }
 function mapOverwrite(updated, rewrite, originalInput) {
-	if (rewrite.kind === "tool_call") return {
+	if (rewrite.kind === "tool_call") return rewrite.locked ? { ok: false } : {
 		ok: true,
 		overwrite: { arguments: updated }
 	};
@@ -7285,6 +9206,7 @@ function mapOverwrite(updated, rewrite, originalInput) {
 			arguments: updated
 		} }
 	};
+	if (rewrite.locked) return { ok: false };
 	for (const key of Object.keys(originalInput)) if (!Object.hasOwn(updated, key) || updated[key] === void 0) return { ok: false };
 	return {
 		ok: true,
@@ -7373,7 +9295,14 @@ function translatePostToolUseOutput(output) {
 		...terminateReason !== void 0 && { terminateReason }
 	};
 }
-function translateStopOutput(output) {
+var COMPACT_COMMAND_RE = /^\s*\/compact(?:\s|$)/i;
+function isNonContinuableStopInput(input) {
+	if (!input) return false;
+	if (input.terminationReason === "TERMINAL_CUSTOM_HOOK") return true;
+	return typeof input.lastUserInput === "string" && COMPACT_COMMAND_RE.test(input.lastUserInput);
+}
+function translateStopOutput(output, input) {
+	if (isNonContinuableStopInput(input)) return HOOK_EMPTY;
 	const out = fields(output);
 	if (!out || out.continue === false) return HOOK_EMPTY;
 	if (out.decision === "block") {
@@ -7839,6 +9768,9 @@ function agentViews(React, { account, readiness, ui, SaveButton, openProvider })
 	const ModelState = ({ onSignIn = openProvider }) => accountState().phase === "signed-in" ? null : actions(note(copy.model.signInToLoad), button(copy.model.signIn, { onClick: onSignIn }));
 	function CreateModel(props) {
 		const { current, snapshot, modelUnavailable } = useCreation(props);
+		React.useEffect(() => {
+			if (snapshot.phase === "ready") account.refreshIfStale?.(snapshot.version);
+		}, [snapshot.phase, snapshot.version]);
 		const slotRef = React.useRef(null);
 		let releaseFocus = () => {};
 		const signIn = useSignIn(props.agent, () => releaseFocus());
@@ -7919,7 +9851,10 @@ function agentViews(React, { account, readiness, ui, SaveButton, openProvider })
 		}), disabled), accountState().phase !== "signed-in" && note(copy.create.models));
 	}
 	function SettingsTab({ agent, save, settingsHost, settingsSection }) {
-		const id = React.useId(), saved = config(agent.config), { offered } = accountState();
+		const id = React.useId(), saved = config(agent.config), { offered } = accountState(), install = installState();
+		React.useEffect(() => {
+			if (install.phase === "ready") account.refreshIfStale?.(install.version);
+		}, [install.phase, install.version]);
 		const [edits, setEdits] = React.useState({}), [awaiting, setAwaiting] = React.useState({});
 		const [busy, setBusy] = React.useState(false), [error, setError] = React.useState({
 			text: "",
@@ -8184,7 +10119,7 @@ function createReadiness(sources) {
 				if (res.code !== 0) throw new Error(copy.error.installFailed(res.code));
 				folder = res.folder;
 				if (!signal.aborted) {
-					const invalid = await sources.validate(installer.version, folder, signal).catch(() => copy.install.couldNotStart);
+					const invalid = await sources.validate(installer.version, folder, signal).catch((e) => posixLaunchDiagnostic("", e) ?? copy.install.couldNotStart);
 					if (invalid !== void 0) throw new Error(invalid);
 				}
 				if (!signal.aborted) {
@@ -8349,12 +10284,37 @@ function identifiesAs(hello, version) {
 	const { agentInfo, agentCapabilities: cap, protocolVersion } = hello;
 	return agentInfo?.name === "Antigravity ACP Server" && typeof agentInfo.version === "string" && agentInfo.version.replace(/^(v|agy_acp_server_)/, "") === version && (protocolVersion === 1 || protocolVersion === 2) && cap?.loadSession === true && !!cap.sessionCapabilities?.resume && !!cap.auth?.logout;
 }
-function launchFailureMessage(stderr, code) {
+var ENOEXEC_RE = /\bENOEXEC\b|Exec format error|cannot execute binary file|Bad CPU type in executable/i;
+var EPERM_RE = /\b(?:EPERM|EACCES)\b|Operation not permitted|Permission denied/i;
+function posixLaunchDiagnostic(text, error) {
+	const seen = /* @__PURE__ */ new Set();
+	const parts = text ? [text] : [];
+	for (let cur = error; cur !== void 0 && cur !== null && !seen.has(cur) && seen.size < 8;) {
+		seen.add(cur);
+		if (typeof cur === "string") {
+			parts.push(cur);
+			break;
+		}
+		if (typeof cur !== "object") break;
+		const rec = cur;
+		if (rec.code === "ENOEXEC") return copy.install.wrongArchitecture;
+		if (rec.code === "EPERM" || rec.code === "EACCES") return copy.install.permissionDenied;
+		if (typeof rec.message === "string" && rec.message) parts.push(rec.message);
+		cur = rec.cause;
+	}
+	const combined = parts.join("\n");
+	if (ENOEXEC_RE.test(combined)) return copy.install.wrongArchitecture;
+	if (EPERM_RE.test(combined)) return copy.install.permissionDenied;
+}
+function launchFailureMessage(stderr, code, error) {
 	const out = copy.install;
 	if (/\b(AF_INET6|enforce_kernel_ipv6_support)\b/.test(stderr)) return out.ipv6;
 	if (/page-size\.cc|Compile-time page size does not match/.test(stderr)) return out.largePages;
-	const lib = /error while loading shared libraries:\s*([^:\r\n]+)/i.exec(stripAnsi(stderr))?.[1]?.replace(/[\x00-\x1f\x7f]/g, " ").trim();
+	const clean = stripAnsi(stderr);
+	const lib = /error while loading shared libraries:\s*([^:\r\n]+)/i.exec(clean)?.[1]?.replace(/[\x00-\x1f\x7f]/g, " ").trim();
 	if (lib) return out.missingLibrary(lib.length > 120 ? cut(lib, 119) + "…" : lib);
+	const posix = posixLaunchDiagnostic(clean, error);
+	if (posix) return posix;
 	return typeof code === "number" && Number.isInteger(code) && code !== 0 ? out.couldNotStartWithCode(code) : out.couldNotStart;
 }
 async function verify(spawn, launch, version, signal) {
@@ -8379,13 +10339,13 @@ async function verify(spawn, launch, version, signal) {
 	} catch (error) {
 		signal.throwIfAborted();
 		if (deadline.aborted) return copy.install.timedOut;
-		if (!started) return error instanceof AgyError ? error.message : copy.install.couldNotStart;
+		if (!started) return error instanceof AgyError ? error.message : posixLaunchDiagnostic("", error) ?? copy.install.couldNotStart;
 		const running = client.connected, settle = AbortSignal.any([deadline, AbortSignal.timeout(5e3)]);
 		const waitExit = () => withSignal(exited, settle).catch(() => void 0);
 		if (!running && exited) await waitExit();
 		await withSignal(client.close(), settle).catch(() => void 0);
 		if (!running && exited && code === void 0) await waitExit();
-		return launchFailureMessage(stderr, running ? void 0 : code ?? (error instanceof ProcessExited ? error.code : void 0));
+		return launchFailureMessage(stderr, running ? void 0 : code ?? (error instanceof ProcessExited ? error.code : void 0), error);
 	} finally {
 		await client.close().catch(() => void 0);
 	}
@@ -8393,15 +10353,15 @@ async function verify(spawn, launch, version, signal) {
 var versions = /^\d+\.\d+\.\d+$/;
 function parseRelease(output) {
 	const [platform, ...body] = (output ?? "").split("\n");
-	const match = /^(darwin|linux)_(amd64|arm64)(_musl)?$/.exec(platform);
+	const match = /^(darwin|linux)_(amd64|arm64)$/.exec(platform);
 	if (!match) return;
 	try {
 		const { version, url, sha512 } = JSON.parse(body.join("\n")) ?? {};
 		if (typeof version !== "string" || !versions.test(version) || typeof url !== "string" || typeof sha512 !== "string" || !/^[a-f0-9]{128}$/i.test(sha512)) return;
-		const [, os, arch, musl = ""] = match, prefix = `https://storage.googleapis.com/antigravity-public/antigravity-cli/${version}-`;
+		const [, os, arch] = match, prefix = `https://storage.googleapis.com/antigravity-public/antigravity-cli/${version}-`;
 		if (!url.startsWith(prefix)) return;
 		const path = url.slice(prefix.length);
-		const expected = `${os}${arch === "arm64" ? "-arm" : "-x64"}${musl ? "-musl" : ""}/cli_${os === "darwin" ? "mac" : "linux"}_${arch === "amd64" ? "x64" : arch}${musl}.tar.gz`;
+		const expected = `${os}${arch === "arm64" ? "-arm" : "-x64"}/cli_${os === "darwin" ? "mac" : "linux"}_${arch === "amd64" ? "x64" : arch}.tar.gz`;
 		if (/^\d+\//.test(path) && path.replace(/^\d+\//, "") === expected) return {
 			version,
 			url,
@@ -8417,6 +10377,7 @@ function hostSources(host, store, launch) {
 	const release = async (signal) => {
 		const value = await withSignal(host.runCommand("release"), signal);
 		signal.throwIfAborted();
+		if (value?.trim() === "musl") throw new Error(copy.install.muslUnsupported);
 		return parseRelease(value);
 	};
 	return {
@@ -8427,17 +10388,24 @@ function hostSources(host, store, launch) {
 			const artifact = selected ?? await release(signal);
 			if (!artifact) throw new Error(copy.error.noRelease);
 			let folder = "";
-			const child = await spawn("install", {
-				args: [
-					"stage",
-					artifact.url,
-					artifact.sha512
-				],
-				onStdout: (c) => {
-					folder += c;
-				},
-				onStderr
-			});
+			let child;
+			try {
+				child = await spawn("install", {
+					args: [
+						"stage",
+						artifact.url,
+						artifact.sha512
+					],
+					onStdout: (c) => {
+						folder += c;
+					},
+					onStderr
+				});
+			} catch (e) {
+				const diag = posixLaunchDiagnostic("", e);
+				if (diag) throw new Error(diag);
+				throw e;
+			}
 			return {
 				version: artifact.version,
 				exited: child.exited.then((code) => ({
@@ -8733,17 +10701,88 @@ async function referencedChips({ agent, trigger }, host, signal) {
 	if (skills.length) sections.push(`<referenced-skills>\nThe owner's message asks you to use these skills on this device. Read each SKILL.md before you start (literal paths): ${pathList(skills)}.\n</referenced-skills>`);
 	return sections.join("\n\n");
 }
-var commands$1 = new Set("swarm compact goal plan schedule browser grill-me learn logout help clear init review model theme mcp skills plugins agents usage status bug memory cost resume fork rewind exit quit login doctor config permissions hooks context export add-dir credentials creds checkpoint undo redo new rename title".split(" "));
-var isSlashCommand = (text) => /^\/[^\s/]+(?:\s|$)/u.test(text.trimStart());
+var commands$1 = new Set("swarm compact goal plan schedule browser grill-me learn logout help clear init review model theme mcp skills plugins agents usage status bug memory cost resume fork rewind exit quit login doctor config permissions hooks context export add-dir credentials creds checkpoint undo redo new rename title teamwork boost".split(" "));
+var SLASH_CMD_RE = /(?<=^|[\s([{"'\x60])\/([A-Za-z0-9][A-Za-z0-9_-]*(?::[A-Za-z0-9_-]+)*)(?=$|[\s)\]}"'\x60]|[.,;:!?]+(?=$|[\s)\]}"'\x60]))/gu;
+var LEADING_REQUEST_CMD_RE = /^(\s*(?:@[^\s/,:;()[\]{}"'\x60]+(?:\s*\([0-9a-fA-F]{64}\))?[,:]?\s+)*)(\/[A-Za-z0-9][A-Za-z0-9_-]*(?::[A-Za-z0-9_-]+)*)(?=$|[\s)\]}"'\x60]|[.,;:!?]+(?=$|[\s)\]}"'\x60]))/u;
+var ENVELOPE_SECTION_RE = /(^<(context|mention|thread-context|conversation-context|core-memory|workspace-canvas|agent-instructions|owner-instructions|plugin-instructions|interest|new-message-arrived-while-you-were-working|referenced-folders|referenced-skills|buzz-event)(?:\s[^<>]*)?>)([\s\S]*?)(<\/\2>(?=\r?$))/gm;
+var EVENT_BODY_RE = /^(\r?\n?)(\{[^\r\n]*\})(\r?\nRequest: )("[^\r\n]*")(\r?\n?)$/;
+var EVENT_JSON_RE = /^(\r?\n?)(\{[\s\S]*\})(\r?\n?)$/;
+var quotedJson = (value) => JSON.stringify(value).replace(/</g, "\\u003c").replace(/>/g, "\\u003e");
+var isSlashCommand = (text) => /^\/(?!\u2060)[^\s/]+(?:\s|$)/u.test(text.trimStart());
 function advertisedCommands(values) {
 	const names = new Set(values?.map((c) => c.replace(/^\/+/, "").trim().toLowerCase()).filter(Boolean));
 	return names.size ? names : void 0;
 }
 function defuseQuotedSlashCommands(text, advertised) {
-	return text.replace(/(?<=^|[\s([{"'\x60])\/([A-Za-z0-9][A-Za-z0-9_-]*(?::[A-Za-z0-9_-]+)*)(?=$|[\s)\]}"'\x60]|[.,;:!?]+(?=$|[\s)\]}"'\x60]))/gu, (m, name) => commands$1.has(name.toLowerCase()) || advertised?.has(name.toLowerCase()) ? "/⁠" + name : m);
+	return text.replace(SLASH_CMD_RE, (m, name) => commands$1.has(name.toLowerCase()) || advertised?.has(name.toLowerCase()) ? "/⁠" + name : m);
 }
-function defuseSlashCommands(text, advertised) {
-	return text.replace(/(^<(thread-context|conversation-context|core-memory)(?:\s[^<>]*)?>)([\s\S]*?)(<\/\2>(?=\r?$))/gm, (_, open, _s, body, close) => open + defuseQuotedSlashCommands(body, advertised) + close);
+function defusePlainRequest(text, advertised, directOwner) {
+	if (!directOwner) return defuseQuotedSlashCommands(text, advertised);
+	const leading = LEADING_REQUEST_CMD_RE.exec(text);
+	return leading ? leading[0] + defuseQuotedSlashCommands(text.slice(leading[0].length), advertised) : defuseQuotedSlashCommands(text, advertised);
+}
+function defuseJsonValue(value, advertised, directOwner, topLevel = false) {
+	if (typeof value === "string") return defuseQuotedSlashCommands(value, advertised);
+	if (Array.isArray(value)) {
+		let changed = false;
+		const out = value.map((item) => {
+			const next = defuseJsonValue(item, advertised, directOwner);
+			if (next !== item) changed = true;
+			return next;
+		});
+		return changed ? out : value;
+	}
+	const obj = fields(value);
+	if (!obj) return value;
+	let changed = false;
+	const out = Object.create(null);
+	for (const [k, v] of Object.entries(obj)) {
+		const next = topLevel && k === "content" && typeof v === "string" ? defusePlainRequest(v, advertised, directOwner) : defuseJsonValue(v, advertised, directOwner);
+		if (next !== v) changed = true;
+		out[k] = next;
+	}
+	return changed ? out : value;
+}
+function defuseRequestSlashCommands(text, advertised, directOwner = false) {
+	const body = EVENT_BODY_RE.exec(text);
+	if (body) try {
+		const event = fields(JSON.parse(body[2])), request = JSON.parse(body[4]);
+		if (event && typeof request === "string") {
+			const nextEvent = defuseJsonValue(event, advertised, directOwner, true);
+			const nextRequest = defusePlainRequest(request, advertised, directOwner);
+			if (nextEvent === event && nextRequest === request) return text;
+			return body[1] + (nextEvent === event ? body[2] : quotedJson(nextEvent)) + body[3] + (nextRequest === request ? body[4] : quotedJson(nextRequest)) + body[5];
+		}
+	} catch (e) {
+		if (!(e instanceof SyntaxError)) throw e;
+	}
+	const single = EVENT_JSON_RE.exec(text);
+	if (single) try {
+		const event = fields(JSON.parse(single[2]));
+		if (event) {
+			const nextEvent = defuseJsonValue(event, advertised, directOwner, true);
+			return nextEvent === event ? text : single[1] + quotedJson(nextEvent) + single[3];
+		}
+	} catch (e) {
+		if (!(e instanceof SyntaxError)) throw e;
+	}
+	return defusePlainRequest(text, advertised, directOwner);
+}
+function defuseSlashCommands(text, advertised, directOwner = false) {
+	let out = "", cursor = 0, handledBuzzEvent = false;
+	for (const m of text.matchAll(ENVELOPE_SECTION_RE)) {
+		const index = m.index;
+		if (index > cursor) out += defuseQuotedSlashCommands(text.slice(cursor, index), advertised);
+		const [, open, tag, body, close] = m;
+		if (tag === "buzz-event" && !handledBuzzEvent) {
+			handledBuzzEvent = true;
+			out += open + defuseRequestSlashCommands(body, advertised, directOwner) + close;
+		} else out += open + defuseQuotedSlashCommands(body, advertised) + close;
+		cursor = index + m[0].length;
+	}
+	if (cursor === 0) return defuseRequestSlashCommands(text, advertised, directOwner);
+	if (cursor < text.length) out += defuseQuotedSlashCommands(text.slice(cursor), advertised);
+	return out;
 }
 function logoutCommand(trigger, agent, hasAttachments) {
 	if (hasAttachments) return "none";
@@ -8758,6 +10797,30 @@ function logoutCommand(trigger, agent, hasAttachments) {
 }
 // src/delivery-data.ts
 var AttachmentError = class extends AgyError {};
+function decodedBase64Bytes(data) {
+	if (!data || data.length % 4 === 1) return -1;
+	const pad = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
+	if (pad && data.length % 4 !== 0) return -1;
+	const body = pad ? data.slice(0, -pad) : data;
+	if (!body || /[^A-Za-z0-9+/]/.test(body)) return -1;
+	return Math.floor(data.length * 3 / 4) - pad;
+}
+function previewImageBlock(preview, total) {
+	if (typeof preview !== "string" || !preview) return;
+	const clean = /\s/.test(preview) ? preview.replace(/\s+/g, "") : preview;
+	const bytes = decodedBase64Bytes(clean);
+	if (bytes <= 0 || !fitsFile("image", bytes) || !fits("image", bytes, total)) return;
+	const sniffed = sniffImageMimeType(clean);
+	if (!sniffed) return;
+	return {
+		block: {
+			type: "image",
+			mimeType: sniffed,
+			data: clean
+		},
+		bytes
+	};
+}
 async function promptContent(kit, host, delivery, caps, cwd, signal, read, conversation, cursor, standalone, model) {
 	const knownModel = model?.trim();
 	const promptCaps = caps.promptCapabilities ? {
@@ -8836,30 +10899,59 @@ async function promptContent(kit, host, delivery, caps, cwd, signal, read, conve
 				const media = res.value;
 				locations.push(savedLine(att, media.path));
 				if (!kind) continue;
-				if (!fitsFile(kind, media.size)) {
-					if (kind === "image") throw new AttachmentError(copy.error.imageTooLarge(name));
+				if (kind === "image") {
+					const fileFits = fitsFile("image", media.size);
+					const budgetFits = fileFits && fits("image", media.size, total);
+					if (media.data && budgetFits) {
+						const sniffed = sniffImageMimeType(media.data);
+						if (sniffed) {
+							blocks.push({
+								type: "image",
+								mimeType: sniffed,
+								data: media.data
+							});
+							total += media.size;
+						}
+						continue;
+					}
+					if (!fileFits || !budgetFits || !media.data && !read) {
+						const preview = previewImageBlock(media.preview, total);
+						if (preview) {
+							blocks.push(preview.block);
+							total += preview.bytes;
+							continue;
+						}
+						if (!fileFits) throw new AttachmentError(copy.error.imageTooLarge(name));
+						continue;
+					}
+					if (!read) continue;
+					const bytes = await load(name, (s) => read(media.path, cwd, s), 3e4);
+					sig.throwIfAborted();
+					if (!fitsFile("image", bytes.length)) throw new AttachmentError(copy.error.attachmentUnreadable(name));
+					if (!fits("image", bytes.length, total)) {
+						const preview = previewImageBlock(media.preview, total);
+						if (preview) {
+							blocks.push(preview.block);
+							total += preview.bytes;
+						}
+						continue;
+					}
+					const resolved = sniffImageBytes(bytes);
+					if (!resolved) continue;
+					blocks.push({
+						type: "image",
+						mimeType: resolved,
+						data: base64(bytes)
+					});
+					total += bytes.length;
 					continue;
 				}
+				if (!fitsFile(kind, media.size)) continue;
 				if (!fits(kind, media.size, total)) continue;
 				const uri = fileUri(media.path);
-				if (kind === "image" && media.data) {
-					const sniffed = sniffImageMimeType(media.data);
-					if (sniffed) {
-						blocks.push({
-							type: "image",
-							mimeType: sniffed,
-							data: media.data
-						});
-						total += media.size;
-					}
-					continue;
-				}
 				const bytes = read && (kind !== "pdf" || media.size <= 15728640) ? await load(name, (s) => read(media.path, cwd, s), 3e4) : void 0;
 				sig.throwIfAborted();
-				if (bytes && !fitsFile(kind, bytes.length)) {
-					if (kind !== "image") continue;
-					throw new AttachmentError(copy.error.attachmentUnreadable(name));
-				}
+				if (bytes && !fitsFile(kind, bytes.length)) continue;
 				if (bytes && !fits(kind, bytes.length, total)) continue;
 				if (kind === "pdf") {
 					blocks.push(bytes && bytes.byteLength <= 15728640 ? {
@@ -8889,15 +10981,11 @@ async function promptContent(kit, host, delivery, caps, cwd, signal, read, conve
 								text
 							}
 						});
-					} else {
-						const resolved = kind === "image" ? sniffImageBytes(bytes) : mimeType;
-						if (!resolved) continue;
-						blocks.push({
-							type: kind,
-							mimeType: resolved,
-							data: base64(bytes)
-						});
-					}
+					} else blocks.push({
+						type: kind,
+						mimeType,
+						data: base64(bytes)
+					});
 					total += bytes.length;
 				}
 			}
@@ -8945,8 +11033,8 @@ async function promptContent(kit, host, delivery, caps, cwd, signal, read, conve
 			prepared,
 			blocks,
 			text: prompt ? [
-				chips,
 				prompt,
+				chips,
 				...locations
 			].filter(Boolean).join("\n\n") : prompt
 		};
@@ -9397,8 +11485,18 @@ function proxyBuzzTools(handler) {
 				result: listedTools(res.result)
 			};
 		}
-		const proxy = req.method === "tools/call" ? proxyRequest(req.params?.name, req.params?.arguments) : void 0;
-		if (!proxy) return handler(message);
+		if (req.method !== "tools/call") return handler(message);
+		const params = fields(req.params);
+		const rawArgs = params?.arguments;
+		const callArgs = rawArgs === void 0 ? void 0 : unwrapQuotedKeys(rawArgs);
+		const proxy = proxyRequest(params?.name, callArgs);
+		if (!proxy) return handler(params && callArgs !== rawArgs ? {
+			...req,
+			params: {
+				...params,
+				arguments: callArgs
+			}
+		} : message);
 		const answer = (result) => ({
 			jsonrpc: "2.0",
 			id: req.id,
@@ -9425,7 +11523,7 @@ function proxyBuzzTools(handler) {
 			reply = await handler({
 				...req,
 				params: {
-					...req.params,
+					...params,
 					name: proxy.name,
 					arguments: forwardArgs
 				}
@@ -9469,8 +11567,83 @@ var lostReply = (turn) => turn.place && turn.trigger === "mention" && !turn.post
 var ROSTER_LIMIT = 262144;
 var TRANSCRIPT_TAIL_LIMIT = 262144;
 var BOARD_LIMIT = 4194304;
+var FULL_TRANSCRIPT_LIMIT = 16777216;
 var decoder = new TextDecoder();
+var INBOX_FILE_CACHE_MAX_ENTRIES = 8192;
+var INBOX_FILE_CACHE_MAX_BYTES = 16777216;
+var PARENT_INBOX_CACHE_MAX = 16;
 var mTimes = (list) => new Map(list.flatMap(({ name, mtimeMs }) => mtimeMs === void 0 ? [] : [[name, mtimeMs]]));
+var rosterModel = (entry) => typeof entry?.applied_model === "string" && entry.applied_model.trim() || typeof entry?.model === "string" && entry.model.trim() || void 0;
+function rosterModels(raw) {
+	const out = /* @__PURE__ */ new Map(), rows = fields(decode(raw)?.members);
+	if (!rows) return out;
+	for (const val of Object.values(rows)) {
+		const entry = fields(val), id = typeof entry?.conversation_id === "string" ? entry.conversation_id : void 0;
+		const model = rosterModel(entry);
+		if (id && model) out.set(id, model);
+	}
+	return out;
+}
+var freshParentSummary = () => ({
+	stamps: /* @__PURE__ */ new Map(),
+	latestReports: /* @__PURE__ */ new Map(),
+	latestIdleReports: /* @__PURE__ */ new Map(),
+	undatedReports: /* @__PURE__ */ new Map(),
+	senderEntries: /* @__PURE__ */ new Map()
+});
+function foldParentMessage(summary, name, raw) {
+	const info = classifyParentMessage(raw);
+	if (info.unreadable) {
+		summary.unreadable ??= {
+			name,
+			raw
+		};
+		return;
+	}
+	if (!info.validReport) summary.invalidReport ??= {
+		name,
+		raw
+	};
+	if (info.stopTime !== void 0 && (!summary.latestStop || info.stopTime >= summary.latestStop.time)) summary.latestStop = {
+		name,
+		raw,
+		time: info.stopTime
+	};
+	if (info.reportId !== void 0) {
+		if (info.reportTime !== void 0) {
+			const target = info.reportIdle ? summary.latestIdleReports : summary.latestReports;
+			const prev = target.get(info.reportId);
+			if (!prev || info.reportTime >= prev.time) target.set(info.reportId, {
+				name,
+				raw,
+				time: info.reportTime
+			});
+		} else {
+			const list = summary.undatedReports.get(info.reportId);
+			const item = {
+				name,
+				raw
+			};
+			if (list) list.push(item);
+			else summary.undatedReports.set(info.reportId, [item]);
+		}
+	}
+	if (info.sender && !summary.senderEntries.has(info.sender)) summary.senderEntries.set(info.sender, {
+		name,
+		raw
+	});
+}
+function materializeParentSummary(summary) {
+	const out = /* @__PURE__ */ new Map();
+	if (summary.unreadable) out.set(summary.unreadable.name, summary.unreadable.raw);
+	if (summary.invalidReport) out.set(summary.invalidReport.name, summary.invalidReport.raw);
+	if (summary.latestStop) out.set(summary.latestStop.name, summary.latestStop.raw);
+	for (const e of summary.latestReports.values()) out.set(e.name, e.raw);
+	for (const e of summary.latestIdleReports.values()) out.set(e.name, e.raw);
+	for (const list of summary.undatedReports.values()) for (const e of list) out.set(e.name, e.raw);
+	for (const e of summary.senderEntries.values()) out.set(e.name, e.raw);
+	return out;
+}
 var unavailable = (kind = "") => /* @__PURE__ */ new Error(`Antigravity ${kind}session files are unavailable.`);
 var createBudget = () => {
 	let rem = PROBE_BYTE_BUDGET;
@@ -9526,13 +11699,48 @@ function createReader(command, read) {
 		const raw = await call(`${sessionId} ~\n`, signal);
 		return raw === null ? void 0 : parseSessionTranscript(raw)?.transcript;
 	}
+	const entryStamp = (e) => e.mtimeMs === void 0 ? void 0 : `${e.path}:${e.mtimeMs}:${e.size ?? ""}`;
+	const inboxFileCache = /* @__PURE__ */ new Map();
+	let inboxCacheBytes = 0;
+	const parentInboxCache = /* @__PURE__ */ new Map();
+	function putInboxCache(path, stamp, body, byteLength) {
+		const prev = inboxFileCache.get(path);
+		if (prev) {
+			inboxCacheBytes -= prev.bytes;
+			inboxFileCache.delete(path);
+		}
+		while (inboxFileCache.size >= INBOX_FILE_CACHE_MAX_ENTRIES || inboxFileCache.size > 0 && inboxCacheBytes + byteLength > INBOX_FILE_CACHE_MAX_BYTES) {
+			const oldestKey = inboxFileCache.keys().next().value;
+			inboxCacheBytes -= inboxFileCache.get(oldestKey).bytes;
+			inboxFileCache.delete(oldestKey);
+		}
+		if (byteLength <= INBOX_FILE_CACHE_MAX_BYTES) {
+			inboxFileCache.set(path, {
+				stamp,
+				text: body,
+				bytes: byteLength
+			});
+			inboxCacheBytes += byteLength;
+		}
+	}
 	async function text(entry, root, signal, budget) {
 		if (!read) throw unavailable();
 		budget?.charge(0);
+		const stamp = entry.name !== "read" && entry.path.includes("/messages/") ? entryStamp(entry) : void 0;
+		if (stamp !== void 0) {
+			const hit = inboxFileCache.get(entry.path);
+			if (hit && hit.stamp === stamp) {
+				inboxFileCache.delete(entry.path);
+				inboxFileCache.set(entry.path, hit);
+				return hit.text;
+			}
+		}
 		const data = await withSignal(read(entry.path, root, signal), signal);
 		if (data.byteLength > 1048576) throw new Error("Antigravity session file is too large.");
 		budget?.charge(data.byteLength);
-		return decoder.decode(data);
+		const decoded = decoder.decode(data);
+		if (stamp !== void 0) putInboxCache(entry.path, stamp, decoded, data.byteLength);
+		return decoded;
 	}
 	async function texts(entries, root, signal, budget, concurrency = 8) {
 		if (!entries.length) return /* @__PURE__ */ new Map();
@@ -9546,6 +11754,59 @@ function createReader(command, read) {
 		} catch (err) {
 			batch.abort();
 			throw err;
+		}
+	}
+	async function readParentInboxReports(id, files, signal, budget) {
+		const cacheKey = `${files.root}/${id}`;
+		const reportFiles = files.messages.filter((f) => f.name !== "read");
+		if (!reportFiles.length) {
+			parentInboxCache.delete(cacheKey);
+			return /* @__PURE__ */ new Map();
+		}
+		const byName = new Map(reportFiles.map((f) => [f.name, f]));
+		const prev = parentInboxCache.get(cacheKey);
+		let summary;
+		if (prev) {
+			let valid = true;
+			for (const [name, stamp] of prev.stamps) {
+				const cur = byName.get(name);
+				if (!cur || entryStamp(cur) !== stamp) {
+					valid = false;
+					break;
+				}
+			}
+			if (valid) summary = prev;
+		}
+		if (!summary) summary = freshParentSummary();
+		const added = reportFiles.filter((f) => !summary.stamps.has(f.name));
+		if (added.length) {
+			const loaded = await texts(added, files.root, signal, budget, 3);
+			for (const entry of added) {
+				const raw = loaded.get(entry.name);
+				if (raw === void 0) continue;
+				foldParentMessage(summary, entry.name, raw);
+				const stamp = entryStamp(entry);
+				if (stamp !== void 0) summary.stamps.set(entry.name, stamp);
+			}
+		}
+		const out = materializeParentSummary(summary);
+		if (added.some((e) => entryStamp(e) === void 0)) parentInboxCache.delete(cacheKey);
+		else {
+			parentInboxCache.delete(cacheKey);
+			parentInboxCache.set(cacheKey, summary);
+			if (parentInboxCache.size > PARENT_INBOX_CACHE_MAX) parentInboxCache.delete(parentInboxCache.keys().next().value);
+		}
+		return out;
+	}
+	async function readFullTranscriptSteps(root, childId, wanted, signal) {
+		if (!wanted.size || !read) return;
+		const path = `${root}/brain/${childId}/.system_generated/logs/transcript_full.jsonl`;
+		try {
+			const data = await withSignal(read(path, root, signal), signal);
+			if (data.byteLength > FULL_TRANSCRIPT_LIMIT) return;
+			return parseFullTranscriptSteps(decoder.decode(data), wanted);
+		} catch {
+			signal.throwIfAborted();
 		}
 	}
 	async function unread(files, cwd, signal, budget) {
@@ -9628,7 +11889,6 @@ function createReader(command, read) {
 		};
 	}
 	const terminalRecords = /* @__PURE__ */ new Map();
-	const entryStamp = (e) => e.mtimeMs === void 0 ? void 0 : `${e.path}:${e.mtimeMs}:${e.size ?? ""}`;
 	const getTerminalCache = (cacheKey, currentNames) => {
 		let verified = terminalRecords.get(cacheKey);
 		if (!verified) {
@@ -9709,6 +11969,7 @@ function createReader(command, read) {
 				childId: entry.name,
 				record: rec,
 				inbox: obs.inbox,
+				transcript: obs.files.transcript,
 				step: Number.isFinite(obs.step) ? obs.step : void 0,
 				wake: obs.wake,
 				noTranscript: obs.noTranscript,
@@ -9749,10 +12010,10 @@ function createReader(command, read) {
 		const r = await inbox(id, cwd, signal).catch(() => void 0);
 		if (r) return capturePendingReplyBaseline(r.messages, r.files.transcript, r.receiptsUnavailable, includeUser);
 	}
-	async function pendingState(id, cwd, signal, base, includeUser = false) {
+	async function pendingState(id, cwd, signal, base, includeUser = false, since) {
 		const r = await inbox(id, cwd, signal).catch(() => void 0);
 		if (!r) return { status: "unknown" };
-		if (pendingReply(r.messages, r.files.transcript, void 0, r.receiptsUnavailable, base, includeUser)) return {
+		if (pendingReply(r.messages, r.files.transcript, since, r.receiptsUnavailable, base, includeUser)) return {
 			status: "pending",
 			transcript: r.files.transcript
 		};
@@ -9766,11 +12027,11 @@ function createReader(command, read) {
 			transcript: r.files.transcript
 		};
 	}
-	async function pending(id, cwd, signal, base, includeUser = false) {
-		return (await pendingState(id, cwd, signal, base, includeUser)).status === "pending";
+	async function pending(id, cwd, signal, base, includeUser = false, since) {
+		return (await pendingState(id, cwd, signal, base, includeUser, since)).status === "pending";
 	}
 	let liveRound = 0;
-	async function live(id, signal, base, processStartedAt, now, released) {
+	async function live(id, signal, base, processStartedAt, now, released, since) {
 		if (!command || !read || !isNativeId(id)) return "idle";
 		const budget = createBudget();
 		try {
@@ -9794,11 +12055,26 @@ function createReader(command, read) {
 					body
 				});
 			}
-			const obs = hasLiveSwarmRoster(members) || aliveChildren(children).some((c) => !swarmIds.has(c)) || pendingBackgroundTasks(files.transcript, /* @__PURE__ */ new Map(), 0, released).length > 0 ? await texts(files.messages, files.root, signal, budget, 3).then((messages) => ({
-				messages,
-				omittedAllRead: files.messagesComplete,
-				receiptsUnavailable: files.receiptsUnavailable
-			}), (err) => {
+			const full = hasLiveSwarmRoster(members) || aliveChildren(children).some((c) => !swarmIds.has(c)) || pendingBackgroundTasks(files.transcript, /* @__PURE__ */ new Map(), 0, released).length > 0;
+			const canSummarizeParent = !files.messagesOverLimit && !files.omittedMessages.length;
+			const obs = full ? await (async () => {
+				if (canSummarizeParent) {
+					const summary = await readParentInboxReports(id, files, signal, budget);
+					const unreadObs = await unread(files, files.root, signal, budget);
+					const merged = new Map(summary);
+					for (const [k, v] of unreadObs.messages) merged.set(k, v);
+					return {
+						messages: merged,
+						omittedAllRead: unreadObs.omittedAllRead,
+						receiptsUnavailable: unreadObs.receiptsUnavailable
+					};
+				}
+				return {
+					messages: await texts(files.messages, files.root, signal, budget, 3),
+					omittedAllRead: files.messagesComplete,
+					receiptsUnavailable: files.receiptsUnavailable
+				};
+			})().catch((err) => {
 				if (budget.exceeded) throw err;
 				return {
 					messages: /* @__PURE__ */ new Map(),
@@ -9836,7 +12112,7 @@ function createReader(command, read) {
 			for (const [c, o] of observed) {
 				const isParkedSwarm = parkedSwarmIds.has(c);
 				if (swarmIds.has(c) && !isParkedSwarm || !o.files.children.length) continue;
-				if (!isParkedSwarm && hasParentSentAfterReport(id, c, messages, o.inbox, msgMtimes)) continue;
+				if (!isParkedSwarm && hasChildOpenWork(id, c, messages, o.inbox, msgMtimes, o.files.transcript, wakes.get(c))) continue;
 				const step = steps.get(c), wake = wakes.get(c), noTr = noTranscript.has(c);
 				if (isStoppedByNotice(rootStop, o.inbox, step, wake, false, now) || isStoppedByNotice(processStartedAt, o.inbox, step, wake, true, now, noTr)) continue;
 				const res = await descendantWork(id, files.root, [c], o.files, o.inbox, rootStop, signal, budget, {
@@ -9872,8 +12148,9 @@ function createReader(command, read) {
 				messageMtimes: msgMtimes,
 				processStartedAt,
 				now,
-				releasedCommands: released
-			}, base);
+				releasedCommands: released,
+				pendingReplySince: since
+			}, base, since);
 			return work === "idle" && (plan.truncated || childPlan.truncated || budget.exceeded) ? "unknown" : work;
 		} catch (err) {
 			if (budget.exceeded) return "unknown";
@@ -9900,8 +12177,9 @@ function createReader(command, read) {
 		}
 		const plan = prioritizeProbeChildren(unchecked, trackedIds, eligible, 64, offset, unresolvedIds);
 		const unlisted = prioritizeProbeChildren([...eligible].filter((c) => !byName.has(c)), trackedIds, eligible, 64, offset, unresolvedIds);
-		const childSteps = /* @__PURE__ */ new Map(), childUnreadWake = /* @__PURE__ */ new Map(), childNoTranscript = /* @__PURE__ */ new Set(), tokens = /* @__PURE__ */ new Map();
+		const childSteps = /* @__PURE__ */ new Map(), childUnreadWake = /* @__PURE__ */ new Map(), childNoTranscript = /* @__PURE__ */ new Set(), childTranscripts = /* @__PURE__ */ new Map(), tokens = /* @__PURE__ */ new Map();
 		const observed = /* @__PURE__ */ new Map();
+		const canReadReports = !files.messagesOverLimit && !files.omittedMessages.length;
 		const reportFiles = files.messages.filter((f) => f.name !== "read"), obs = /* @__PURE__ */ new Map();
 		let reportsTask, truncated = unlisted.truncated;
 		const inspect = (c) => {
@@ -9910,7 +12188,7 @@ function createReader(command, read) {
 				truncated = true;
 				return;
 			}
-			if (files.messagesComplete && reportFiles.length) reportsTask ??= texts(reportFiles, files.root, signal, budget, 3).catch(() => void 0);
+			if (canReadReports && reportFiles.length) reportsTask ??= readParentInboxReports(id, files, signal, budget).catch(() => void 0);
 			obs.set(c, (async () => {
 				const r = budget.exceeded ? void 0 : await observe(id, [c], files.root, signal, budget).catch(() => void 0);
 				if (!r) {
@@ -9922,6 +12200,7 @@ function createReader(command, read) {
 					files: r.files,
 					inbox: r.inbox
 				});
+				childTranscripts.set(c, r.files.transcript);
 				if (Number.isFinite(r.step)) childSteps.set(c, r.step);
 				if (r.wake !== void 0) childUnreadWake.set(c, r.wake);
 				if (r.noTranscript) childNoTranscript.add(c);
@@ -9949,13 +12228,13 @@ function createReader(command, read) {
 			}
 			if (eligible.has(c) || !members.has(c) && aliveChildren(/* @__PURE__ */ new Map([[c, raw]])).length) inspect(c);
 		}));
-		const reports = reportsTask ? await reportsTask : obs.size > 0 && files.messagesComplete ? /* @__PURE__ */ new Map() : void 0;
+		const reports = reportsTask ? await reportsTask : obs.size > 0 && canReadReports ? /* @__PURE__ */ new Map() : void 0;
 		if (obs.size) await Promise.all(obs.values());
 		if (signal.aborted) return {};
 		const msgMtimes = mTimes(files.messages), rootStop = reports ? latestStopNotice(reports) : -Infinity;
 		const childDescendantsLive = /* @__PURE__ */ new Set(), childDescendantsUnknown = /* @__PURE__ */ new Set();
 		if (reports) for (const [c, o] of observed) {
-			if (members.has(c) || !o.files.children.length || hasParentSentAfterReport(id, c, reports, o.inbox, msgMtimes)) continue;
+			if (members.has(c) || !o.files.children.length || hasChildOpenWork(id, c, reports, o.inbox, msgMtimes, o.files.transcript, childUnreadWake.get(c))) continue;
 			const step = childSteps.get(c), wake = childUnreadWake.get(c), noTr = childNoTranscript.has(c);
 			if (isStoppedByNotice(rootStop, o.inbox, step, wake, false, now) || isStoppedByNotice(processStartedAt, o.inbox, step, wake, true, now, noTr)) continue;
 			const res = await descendantWork(id, files.root, [c], o.files, o.inbox, rootStop, signal, budget, {
@@ -9976,6 +12255,7 @@ function createReader(command, read) {
 			childSteps,
 			childUnreadWake,
 			childNoTranscript,
+			childTranscripts,
 			childDescendantsLive,
 			childDescendantsUnknown,
 			failedChildren,
@@ -10108,20 +12388,22 @@ function createReader(command, read) {
 				if (!l.transcript) return;
 				const launchMsgs = await texts(l.messages, l.root, sig), launch = childLaunches(id, launchMsgs).find((r) => calls.has(r.id));
 				if (!launch) return;
-				let done = false;
+				let done = false, rosterText;
 				try {
-					const r = await (rosterTask ??= rosterOf(parent, sig));
-					if (childRosterIds(r).has(c)) done = deadMembers(r).has(c) || terminalRecord(c, await text(file, parent.root, sig), false);
+					rosterText = await (rosterTask ??= rosterOf(parent, sig));
+					if (childRosterIds(rosterText).has(c)) done = deadMembers(rosterText).has(c) || terminalRecord(c, await text(file, parent.root, sig), false);
 					else {
-						const reports = await (box ??= texts(parent.messages, parent.root, sig));
-						done = childTranscriptFinalized(id, c, await text(file, parent.root, sig), reports, launchMsgs, parentMtimes);
+						const reports = await (box ??= !parent.messagesOverLimit && !parent.omittedMessages.length ? readParentInboxReports(id, parent, sig) : texts(parent.messages, parent.root, sig));
+						done = childTranscriptFinalized(id, c, await text(file, parent.root, sig), reports, launchMsgs, parentMtimes, l.transcript, unreadWake(l, launchMsgs));
 					}
 				} catch {
 					sig.throwIfAborted();
 				}
-				const rows = transcriptSteps(l.transcript, c, launch.prompt, done, (l.transcriptBytes ?? 0) > TRANSCRIPT_TAIL_LIMIT);
+				const wantedFull = cutEditStepIndices(l.transcript);
+				const fullSteps = wantedFull.size ? await readFullTranscriptSteps(parent.root, c, wantedFull, sig) : void 0;
+				const rows = transcriptSteps(l.transcript, c, launch.prompt, done, (l.transcriptBytes ?? 0) > TRANSCRIPT_TAIL_LIMIT, fullSteps);
 				if (!rows.length) return;
-				const model = latestPlannerModel(l.transcript);
+				const model = rosterModels(rosterText).get(c) ?? latestPlannerModel(l.transcript);
 				return {
 					id: launch.id,
 					rows: [{
@@ -10176,9 +12458,11 @@ function createReader(command, read) {
 			return (await Promise.all(workers.map(async ({ name, c, entry }) => {
 				const rawText = await call(`${id} ~${c}\n`, sig), l = rawText === null ? void 0 : parseSessionTranscript(rawText);
 				if (l?.root !== parent.root) throw unavailable("swarm ");
-				const brief = briefs.get(name) ?? "", rows = transcriptSteps(l.transcript, c, brief, ended.has(c), (l.transcriptBytes ?? 0) > TRANSCRIPT_TAIL_LIMIT);
+				const wantedFull = cutEditStepIndices(l.transcript);
+				const fullSteps = wantedFull.size ? await readFullTranscriptSteps(parent.root, c, wantedFull, sig) : void 0;
+				const brief = briefs.get(name) ?? "", rows = transcriptSteps(l.transcript, c, brief, ended.has(c), (l.transcriptBytes ?? 0) > TRANSCRIPT_TAIL_LIMIT, fullSteps);
 				if (!rows.length) return [];
-				const model = typeof entry.model === "string" && entry.model.trim() || latestPlannerModel(l.transcript);
+				const model = rosterModel(entry) ?? latestPlannerModel(l.transcript);
 				return [{
 					kind: "notice",
 					severity: "info",
@@ -10218,6 +12502,7 @@ var SILENCE_OUTCOME_TIMEOUT_MS = 5e3;
 var HOLD_PROBE_TIMEOUT_MS = 1e4;
 var UNSETTLED_REPLY_VERIFY_MS = 10 * second;
 45 * minute;
+var HOOK_CONTINUE_BASELINE_MAX_RETRIES = 3;
 var CLOCK_SLICE_MS = minute;
 var HOLD_SILENCE_MS = 30 * minute;
 var SCHEDULE_HOLD_MAX_MS = 4 * hour;
@@ -10475,6 +12760,31 @@ function shiftToolProgress(carry, delta) {
 var pendingQuestion = (s) => !!s.asking && s.tools.get(s.asking.id)?.status === "pending";
 var toolFrame = (f) => (f.sessionUpdate === "tool_call" || f.sessionUpdate === "tool_call_update") && typeof f.toolCallId === "string";
 var sleepTime = (now, expected) => now - expected > 1e4 ? now - expected : 0;
+function scheduleSleepAware(fn, ms, clock = Date.now) {
+	let cancelled = false, timer;
+	let deadline = clock() + Math.max(0, ms);
+	const armNext = (now) => {
+		if (cancelled) return;
+		const delay = Math.min(CLOCK_SLICE_MS, Math.max(0, deadline - now));
+		const expected = now + delay;
+		timer = setTimeout(() => {
+			timer = void 0;
+			if (cancelled) return;
+			const fired = clock();
+			deadline += sleepTime(fired, expected);
+			if (fired >= deadline) {
+				cancelled = true;
+				fn();
+			} else armNext(fired);
+		}, delay);
+	};
+	armNext(clock());
+	return () => {
+		cancelled = true;
+		clearTimeout(timer);
+		timer = void 0;
+	};
+}
 var parkDeadline = (p) => Math.max(p.at, p.carryover.last) + PARK_IDLE_MS;
 function recordFrame(state, frame, now, seq) {
 	const kind = frame.sessionUpdate, isTool = toolFrame(frame);
@@ -10497,7 +12807,12 @@ function recordFrame(state, frame, now, seq) {
 		};
 		return;
 	}
-	const id = frame.toolCallId, tool = {
+	const id = frame.toolCallId, freshCall = kind === "tool_call" && finished(prevTool);
+	const tool = freshCall ? {
+		seq,
+		status: "pending",
+		progressAt: now
+	} : {
 		seq,
 		...prevTool,
 		progressAt: now
@@ -10523,6 +12838,10 @@ function recordFrame(state, frame, now, seq) {
 	const childId = frame.rawOutput?.conversation_id;
 	if (typeof childId === "string" && isNativeId(childId.trim())) tool.childSession = childId.trim();
 	state.tools.set(id, tool);
+	if (freshCall) {
+		if (state.asking?.id === id) state.asking = void 0;
+		if (state.children.get(id)?.status === "finished") state.children.delete(id);
+	}
 	const externalMcp = !!(tool.mcp || tool.proxied);
 	if (externalMcp) {
 		state.children.delete(id);
@@ -10661,6 +12980,14 @@ function createWarm(io) {
 		arm(now);
 		if (first) io.requestWake(p.period);
 	}
+	function onHeldCancelled(now, nextPeriod, hasOtherHeld) {
+		const p = parking;
+		if (phase !== "parked_waking" || !p || hasOtherHeld || p.wakeFromFrame) return;
+		phase = "parked_quiet";
+		p.wakes = Math.max(0, p.wakes - 1);
+		p.period = nextPeriod;
+		arm(now);
+	}
 	return {
 		get phase() {
 			return phase;
@@ -10680,6 +13007,7 @@ function createWarm(io) {
 		isCurrentWake,
 		onLiveWork,
 		onHeldRequest,
+		onHeldCancelled,
 		requestClose,
 		park(now, period, carryover, wakes, supportsWake = true) {
 			if (phase !== "busy" && phase !== "acquiring") return;
@@ -10701,7 +13029,8 @@ function createWarm(io) {
 			const p = parking;
 			if (!p || !isParked() && phase !== "acquiring") return;
 			const isTool = toolFrame(frame);
-			const waking = ((frame.sessionUpdate === "agent_message_chunk" || frame.sessionUpdate === "agent_message") && typeof frame.content?.text === "string" && !!frame.content.text.trim() || isTool && (frame.status === "completed" || frame.status === "failed")) && phase === "parked_quiet" && p.supportsWake;
+			const evidence = (frame.sessionUpdate === "agent_message_chunk" || frame.sessionUpdate === "agent_message") && typeof frame.content?.text === "string" && !!frame.content.text.trim() || isTool && (frame.status === "completed" || frame.status === "failed");
+			const waking = evidence && phase === "parked_quiet" && p.supportsWake;
 			if (waking && p.wakes >= 8) return requestClose("wake_limit");
 			recordFrame(p.carryover, frame, now, 0);
 			p.carryover.last = now;
@@ -10735,9 +13064,10 @@ function createWarm(io) {
 				}) - 1;
 				if (isTool) {
 					const map = p.toolFrameIdx ??= /* @__PURE__ */ new Map();
-					if (!map.has(frame.toolCallId)) map.set(frame.toolCallId, pos);
+					if (frame.sessionUpdate === "tool_call" || !map.has(frame.toolCallId)) map.set(frame.toolCallId, pos);
 				}
 			}
+			if (evidence && isParked() && p.supportsWake) p.wakeFromFrame = true;
 			if (waking) onHeldRequest(now);
 			else arm(now);
 		},
@@ -10815,13 +13145,13 @@ function createTurnMachine(options, io) {
 	let firstBaseline, holdBaseline, promptLog;
 	let state = options.carryover ? cloneCarryover(options.carryover) : emptyCarryover(options.now);
 	let heard = options.now, agentHeard = options.now, toolProgress = options.now;
-	let quietUntil, verifyAt, cancelUntil = 0, timerAt;
+	let quietUntil, verifyAt, resumeAt, cancelUntil = 0, timerAt;
 	let childPoll;
 	let readingChildren;
-	let childProbe = 0, replyProbe = 0, silenceProbe = 0, verifyProbe = 0, verifyRetries = 0, holdProbe = 0, hookContinueProbe = 0;
+	let childProbe = 0, replyProbe = 0, silenceProbe = 0, verifyProbe = 0, verifyRetries = 0, holdProbe = 0, hookContinueProbe = 0, hookContinueRetries = 0;
 	let readingReply, wire = false, steerCount = 0, openTools = 0;
 	let advanced = 1, toolEpoch = 1, swarms, swarmSeed = 0, nextSwarmSeed = 0, stopsSwarmWork = false;
-	let answered = false, sentTool = false, human = false, steered = false, followUp = false, enteredHold = false, compactLog = false, hookTerminated = false;
+	let answered = false, sentTool = false, human = false, steered = false, followUp = false, blankRetried = false, enteredHold = false, compactLog = false, hookTerminated = false;
 	let unsettledReplySeen = false, awaitingContinuationOutput = false;
 	let wireInputs = { kind: "idle" };
 	let hookContinueBaseline = "idle";
@@ -10922,7 +13252,7 @@ function createTurnMachine(options, io) {
 		hookContinuedAt: hookContinuedAt ?? now,
 		continuationsSinceBaseline: Math.max(1, continuationsSinceBaseline)
 	});
-	const canArmBaselineVerify = () => !hasUncertainSteerInputs() && (promptLog !== void 0 || hookContinueBaseline === "ambiguous" || hookContinueBaseline === "acquiring");
+	const canArmBaselineVerify = () => !hasUncertainSteerInputs() && (promptLog !== void 0 || hookContinueBaseline === "needed" || hookContinueBaseline === "ambiguous" || hookContinueBaseline === "acquiring");
 	const mergeSwarms = (base, next) => {
 		if (!base?.size && !next?.size) return;
 		const merged = new Map(base);
@@ -10952,10 +13282,13 @@ function createTurnMachine(options, io) {
 		unsettledReplySeen,
 		awaitingContinuationOutput,
 		hookContinueBaseline: hookContinueBaseline === "acquiring" ? "needed" : hookContinueBaseline,
+		hookContinueRetries,
 		preStopMax,
 		preStopInode,
 		hookContinuedAt,
-		continuationsSinceBaseline
+		continuationsSinceBaseline,
+		resumeAt,
+		continued
 	});
 	const previous = /* @__PURE__ */ new Map();
 	const curPhase = () => phase, curReading = () => readingChildren;
@@ -10992,7 +13325,7 @@ function createTurnMachine(options, io) {
 		armSilence(now);
 	};
 	const canVerifyUnsettled = (now) => {
-		if (wire || hasUncertainSteerInputs() || promptLog === void 0 && hookContinueBaseline !== "ambiguous" || awaitingContinuationOutput || steerCount || state.replyOpen || pendingQuestion(state) || answered && !sentTool && !followUp || curReading()) return false;
+		if (wire || hasUncertainSteerInputs() || promptLog === void 0 && hookContinueBaseline !== "needed" && hookContinueBaseline !== "ambiguous" || awaitingContinuationOutput || steerCount || state.replyOpen || pendingQuestion(state) || answered && !sentTool && !followUp || curReading()) return false;
 		for (const t of state.tools.values()) if (!finished(t) && !isDetachableCommand(t)) return false;
 		const b = busy(now);
 		return !b.blocked && (!b.command || !!options.canDetachCommands);
@@ -11047,6 +13380,7 @@ function createTurnMachine(options, io) {
 	function stop(result, now) {
 		if (phase === "ended") return;
 		verifyAt = void 0;
+		resumeAt = void 0;
 		verifyProbe++;
 		phase = "ended";
 		state.last = Math.max(state.last, now);
@@ -11055,12 +13389,28 @@ function createTurnMachine(options, io) {
 		if (result.failure?.broken) io.forgetSession();
 		io.finish(result);
 	}
-	function terminalize(status, keepChildren = false) {
+	function terminalize(status, keepChildren = false, keepCommands = false) {
 		const ids = [];
-		for (const [id, t] of state.tools) if (!finished(t) && (!keepChildren || !state.children.has(id))) ids.push(id);
+		for (const [id, t] of state.tools) {
+			if (finished(t)) continue;
+			if (keepChildren && state.children.has(id)) continue;
+			if (keepCommands && isDetachableCommand(t)) continue;
+			ids.push(id);
+		}
 		if (ids.length) io.terminalizeTools(ids, status);
-		if (keepChildren) {
-			for (const id of [...state.tools.keys()]) if (!state.children.has(id)) state.tools.delete(id);
+		if (keepChildren || keepCommands) {
+			for (const [id, t] of [...state.tools.entries()]) {
+				if (keepChildren && state.children.has(id)) continue;
+				if (keepCommands && isDetachableCommand(t)) {
+					state.tools.set(id, {
+						...t,
+						detached: "released"
+					});
+					continue;
+				}
+				state.tools.delete(id);
+			}
+			if (!keepChildren) state.children.clear();
 		} else {
 			state.tools.clear();
 			state.children.clear();
@@ -11079,11 +13429,11 @@ function createTurnMachine(options, io) {
 	}
 	function fail(failure, now, restart, preserve = true) {
 		if (restart) io.requireRestart();
-		terminalize("failed", preserve && !failure.quota);
+		terminalize("failed", preserve && !failure.quota, preserve && !restart && !failure.broken && !failure.signInRequired && !failure.verificationRequired);
 		const res = {
 			outcome: "failed",
 			failure,
-			...hasParkedWork(state, now) && { reportBackground: true }
+			...(hasParkedWork(state, now) || hasReleasedRunningCommand(state, now)) && { reportBackground: true }
 		};
 		if (openTools) {
 			drain = res;
@@ -11155,9 +13505,17 @@ function createTurnMachine(options, io) {
 	function errorOutcome(failure, now, restart = true) {
 		if (failure.retry && !continued && !hookTerminated) {
 			continued = failure;
-			phase = "prompting";
 			clearTimer();
-			io.sendContinue();
+			const delay = failure.resumeDelayMs ?? 0;
+			if (delay > 0) {
+				phase = "awaiting_resume";
+				resumeAt = now + delay;
+				io.onAwaitingResume?.(delay);
+				arm(now, resumeAt);
+			} else {
+				phase = "prompting";
+				io.sendContinue();
+			}
 		} else fail(failure, now, restart);
 	}
 	function settleSteers(now) {
@@ -11261,12 +13619,14 @@ function createTurnMachine(options, io) {
 			if (inactive()) return;
 			const prev = phase, hadPrior = promptSeq !== 0 || prev !== "prompting";
 			const priorWireInputs = wireInputs;
-			if (isHuman && hadPrior) previous.set(promptSeq, takeSnap(prev === "waiting_steers" ? prev : isHoldPhase() ? "holding" : "prompting"));
+			if (isHuman && hadPrior) previous.set(promptSeq, takeSnap(prev === "waiting_steers" || prev === "awaiting_resume" ? prev : isHoldPhase() ? "holding" : "prompting"));
 			else previous.clear();
 			steered = isHuman && hadPrior;
 			wireInputs = advanceWireInputs(priorWireInputs, baseline, steered);
 			const resumeSilence = promptSeq !== 0 && !wire && isWatching(prev);
 			cancelVerify();
+			resumeAt = void 0;
+			if (prev === "awaiting_resume" && isHuman) continued = void 0;
 			if (!promptSeq) firstBaseline = baseline;
 			promptSeq = seq;
 			promptLog = baseline;
@@ -11275,6 +13635,7 @@ function createTurnMachine(options, io) {
 			if (prev === "probing_hold_outcome") holdProbe++;
 			wire = answered = sentTool = unsettledReplySeen = awaitingContinuationOutput = false;
 			hookContinueBaseline = "idle";
+			hookContinueRetries = 0;
 			preStopMax = preStopInode = hookContinuedAt = void 0;
 			continuationsSinceBaseline = 0;
 			hookContinueProbe++;
@@ -11311,6 +13672,7 @@ function createTurnMachine(options, io) {
 				}
 				if ((removed.hookContinueBaseline === "needed" || removed.hookContinueBaseline === "ambiguous") && prior.promptLog === void 0) {
 					prior.hookContinueBaseline = prior.hookContinueBaseline === "needed" || removed.hookContinueBaseline === "needed" ? "needed" : "ambiguous";
+					prior.hookContinueRetries = Math.max(prior.hookContinueRetries, removed.hookContinueRetries);
 					if (prior.preStopMax === void 0) {
 						prior.preStopMax = removed.preStopMax;
 						prior.preStopInode = removed.preStopInode;
@@ -11370,21 +13732,32 @@ function createTurnMachine(options, io) {
 			unsettledReplySeen = awaitingContinuationOutput ? false : s.unsettledReplySeen;
 			if (promptLog !== void 0) {
 				hookContinueBaseline = "idle";
+				hookContinueRetries = 0;
 				preStopMax = preStopInode = hookContinuedAt = void 0;
 				continuationsSinceBaseline = 0;
 			} else {
 				hookContinueBaseline = s.hookContinueBaseline;
+				hookContinueRetries = s.hookContinueRetries;
 				preStopMax = s.preStopMax;
 				preStopInode = s.preStopInode;
 				hookContinuedAt = s.hookContinuedAt;
 				continuationsSinceBaseline = s.continuationsSinceBaseline;
 			}
+			resumeAt = s.resumeAt;
+			continued = s.continued;
 			hookContinueProbe++;
 			enteredHold = s.enteredHold || toolProgress > s.stamp;
 			quietUntil = readingReply = void 0;
 			if (phase === "holding") evaluate(now);
 			else if (phase === "waiting_steers") settleSteers(now);
-			else if (wire) {
+			else if (phase === "awaiting_resume") {
+				if (resumeAt !== void 0 && now >= resumeAt && !steerCount) {
+					resumeAt = void 0;
+					phase = "prompting";
+					clearTimer();
+					io.sendContinue();
+				} else if (resumeAt !== void 0) arm(now, resumeAt);
+			} else if (wire) {
 				clearTimer();
 				arm(now);
 			} else armSilence(now);
@@ -11560,10 +13933,12 @@ function createTurnMachine(options, io) {
 				} else continuationsSinceBaseline++;
 				hookContinuedAt = now;
 				hookContinueBaseline = "needed";
+				hookContinueRetries = 0;
 			} else {
 				preStopMax = preStopInode = hookContinuedAt = void 0;
 				continuationsSinceBaseline = 0;
 				hookContinueBaseline = "idle";
+				hookContinueRetries = 0;
 			}
 			for (const snap of previous.values()) {
 				const snapPrev = snap.promptLog;
@@ -11581,10 +13956,12 @@ function createTurnMachine(options, io) {
 					} else snap.continuationsSinceBaseline++;
 					snap.hookContinuedAt = now;
 					snap.hookContinueBaseline = "needed";
+					snap.hookContinueRetries = 0;
 				} else {
 					snap.preStopMax = snap.preStopInode = snap.hookContinuedAt = void 0;
 					snap.continuationsSinceBaseline = 0;
 					snap.hookContinueBaseline = "idle";
+					snap.hookContinueRetries = 0;
 				}
 			}
 			if (!wire && isWatching()) {
@@ -11607,6 +13984,7 @@ function createTurnMachine(options, io) {
 			if (seq !== hookContinueProbe || hookContinueBaseline !== "acquiring" || inactive() && !retiring()) return;
 			if (res.status === "resolved") {
 				hookContinueBaseline = "idle";
+				hookContinueRetries = 0;
 				preStopMax = preStopInode = hookContinuedAt = void 0;
 				continuationsSinceBaseline = 0;
 				const freshLog = res.log;
@@ -11630,8 +14008,11 @@ function createTurnMachine(options, io) {
 				}
 				return;
 			}
-			if (res.status === "ambiguous") {
-				hookContinueBaseline = "ambiguous";
+			if (res.status === "ambiguous" || res.status === "failed" && hookContinueRetries + 1 < HOOK_CONTINUE_BASELINE_MAX_RETRIES) {
+				if (res.status === "failed") {
+					hookContinueRetries++;
+					hookContinueBaseline = "needed";
+				} else hookContinueBaseline = "ambiguous";
 				if (phase === "probing_silence_outcome") onSilenceLog(silenceProbe, now);
 				else if (phase === "verifying_unsettled_reply") {
 					phase = "prompting";
@@ -11778,7 +14159,7 @@ function createTurnMachine(options, io) {
 		onHoldLog(seq, now, after, failure) {
 			if (phase !== "probing_hold_outcome" || seq !== holdProbe) return;
 			const row = holdBaseline && logStepAfter(holdBaseline, after), err = failure ?? turnFailure("end_turn", row, now);
-			if (err) return errorOutcome(err, now);
+			if (err) return errorOutcome(err, now, !err.keepProcess);
 			const b = busy(now);
 			if (b.blocked || curReading() || b.command && now < b.commandDeadline) {
 				holdBaseline = row ?? holdBaseline;
@@ -11793,7 +14174,7 @@ function createTurnMachine(options, io) {
 			if (seq === promptSeq && continued && phase === "prompting") fail(continued, now, true, survives);
 		},
 		onPromptSettled(seq, now, reason, opts = {}) {
-			if (seq !== promptSeq || retiring() || phase === "ended" || phase === "draining_failure" || phase === "awaiting_cancel_exit") return;
+			if (seq !== promptSeq || retiring() || phase === "awaiting_resume" || phase === "ended" || phase === "draining_failure" || phase === "awaiting_cancel_exit") return;
 			cancelVerify();
 			previous.clear();
 			if (opts.requested || phase === "cancelling") return finishStopped(now);
@@ -11803,7 +14184,7 @@ function createTurnMachine(options, io) {
 				io.disableSteer();
 				return arm(now, cancelUntil);
 			}
-			if (opts.failure) return errorOutcome(opts.failure, now, !opts.keepProcess);
+			if (opts.failure) return errorOutcome(opts.failure, now, !(opts.keepProcess || opts.failure.keepProcess));
 			const msg = reason === "error" ? opts.errorMessage || copy.error.providerTurnFailed : reason === "max_tokens" ? copy.error.maxTokens : reason === "max_turn_requests" ? copy.error.maxTurnRequests : void 0;
 			if (msg) return fail({
 				message: msg,
@@ -11820,6 +14201,11 @@ function createTurnMachine(options, io) {
 			}
 			if (answered && !sentTool && !followUp) {
 				followUp = true;
+				clearTimer();
+				return io.sendFollowUp();
+			}
+			if (opts.blankReply && !sentTool && !blankRetried && !curReading() && !busy(now).blocked && !busy(now).command) {
+				blankRetried = true;
 				clearTimer();
 				return io.sendFollowUp();
 			}
@@ -11841,6 +14227,15 @@ function createTurnMachine(options, io) {
 				cancelUntil += sleep;
 				if (now < cancelUntil) arm(now, cancelUntil);
 				else finishStopped(now, phase === "cancelling");
+			} else if (phase === "awaiting_resume") {
+				if (resumeAt !== void 0) resumeAt += sleep;
+				if (resumeAt !== void 0 && now < resumeAt) arm(now, resumeAt);
+				else if (!steerCount) {
+					resumeAt = void 0;
+					phase = "prompting";
+					clearTimer();
+					io.sendContinue();
+				}
 			} else if (phase === "holding") evaluate(now);
 			else if (phase === "prompting" && !wire) {
 				if (sleep) {
@@ -11851,7 +14246,7 @@ function createTurnMachine(options, io) {
 					verifyAt = void 0;
 					if (canVerifyUnsettled(now)) {
 						if (promptLog === void 0) {
-							if (hookContinueBaseline === "ambiguous" && io.probeHookContinueBaseline) {
+							if ((hookContinueBaseline === "needed" || hookContinueBaseline === "ambiguous") && io.probeHookContinueBaseline) {
 								phase = "verifying_unsettled_reply";
 								hookContinueBaseline = "acquiring";
 								return io.probeHookContinueBaseline(++hookContinueProbe, hookContinueCtx(now));
@@ -11880,6 +14275,16 @@ function createTurnMachine(options, io) {
 		},
 		onSteerSettled(now) {
 			steerCount = Math.max(0, steerCount - 1);
+			if (phase === "awaiting_resume" && !steerCount && resumeAt !== void 0) {
+				if (now >= resumeAt) {
+					resumeAt = void 0;
+					phase = "prompting";
+					clearTimer();
+					io.sendContinue();
+					return;
+				}
+				arm(now, resumeAt);
+			}
 			if (!wire && phase === "prompting" && !steerCount && unsettledReplySeen && !awaitingContinuationOutput && canArmBaselineVerify() && !pendingQuestion(state) && !io.hasOpenHooks?.()) {
 				verifyAt = now + UNSETTLED_REPLY_VERIFY_MS;
 				armSilence(now);
@@ -11943,18 +14348,23 @@ var turnFolderErrorCode = (err) => {
 	const code = err && typeof err === "object" && "code" in err ? err.code : void 0;
 	return typeof code === "string" && Object.hasOwn(TURN_FOLDER_MESSAGES, code) ? code : void 0;
 };
-var failed = (error, signedOut = false, errorCode) => ({
-	ok: false,
-	error,
-	...signedOut && { signedOut: true },
-	...errorCode && { errorCode }
-});
+var failed = (error, signedOut = false, errorCode, connectionLost) => {
+	const lostConn = !signedOut && !errorCode && (connectionLost ?? isConnectionLostMessage(error));
+	return {
+		ok: false,
+		error,
+		...signedOut && { signedOut: true },
+		...lostConn && { connectionLost: true },
+		...errorCode && { errorCode }
+	};
+};
 var signedOutRenewal = /* @__PURE__ */ new WeakMap();
-var failedOut = (error, signedOut, renewalAtStart, errorCode) => {
-	const res = failed(error, signedOut, errorCode);
+var failedOut = (error, signedOut, renewalAtStart, errorCode, connectionLost) => {
+	const res = failed(error, signedOut, errorCode, connectionLost);
 	if (signedOut) signedOutRenewal.set(res, renewalAtStart);
 	return res;
 };
+var isReusableFailure = (f) => !!f && (f.keepProcess === true || !f.broken && !f.retry && !f.signInRequired && !f.connectionLost && f.message !== copy.error.emptyTurn && f.message !== copy.error.connectionLost && f.message !== copy.error.diskFull && f.message !== copy.error.wrongArchitecture && f.message !== copy.error.permissionDenied && f.message !== copy.error.silent);
 var laneKey = (m, k) => JSON.stringify([m, k]);
 var sessionKey = (m, k) => STORAGE_KEYS.memberPrefix(m, "session") + k;
 var procId = (a, c) => JSON.stringify([
@@ -12137,6 +14547,23 @@ var FallbackTurnError = class extends AgyError {
 		this.code = code;
 	}
 };
+var TurnProviderError = class extends AgyError {
+	connectionLost;
+	constructor(message, connectionLost) {
+		super(message);
+		this.connectionLost = connectionLost;
+	}
+};
+var UnconfirmedSignInRequired = class extends Error {
+	causeError;
+	fallbackError;
+	constructor(causeError, fallbackError) {
+		super();
+		this.causeError = causeError;
+		this.fallbackError = fallbackError;
+	}
+};
+var isAmbiguousSignInError = (err) => err instanceof UnconfirmedSignInRequired || isNoBrowserError(err) || err instanceof AcpError && err.method !== "logout" && !verificationChallenge(err) && err.code === -32e3 && !AUTH_GRANT_RE.test(acpErrorText(err));
 function createRuntime(host, account, kit, store, activity, signInLink = "") {
 	const members = /* @__PURE__ */ new Map(), processes = /* @__PURE__ */ new Set(), warm = /* @__PURE__ */ new Map();
 	const runs = /* @__PURE__ */ new Set(), reservations = /* @__PURE__ */ new Set(), listeners = /* @__PURE__ */ new Set();
@@ -12287,18 +14714,45 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 		s.lastAssistantText = "";
 		s.resetAssistantText = false;
 		s.lastAssistantTextCapped = false;
+		s.assistantLeak = createLeakScanner();
 	};
-	const trackAssistantText = (s, data) => {
-		const kind = data.sessionUpdate;
-		if ((kind === "agent_message" || kind === "agent_message_chunk") && typeof data.content?.text === "string" && data.content.text) {
-			if ((!s.lastAssistantText || s.resetAssistantText) && !data.content.text.trim()) return;
-			if (s.resetAssistantText) clearAssistantText(s);
+	const appendAssistantChunk = (s, chunk, stripLeadingNl) => {
+		if (!chunk) return false;
+		if (Boolean(s.lastAssistantText && !s.resetAssistantText)) {
 			if (!s.lastAssistantTextCapped) {
-				const combined = s.lastAssistantText + data.content.text;
+				const combined = s.lastAssistantText + chunk;
 				s.lastAssistantText = cut(combined, 16384);
 				if (combined.length >= 16384) s.lastAssistantTextCapped = true;
 			}
-		} else if (kind === "tool_call") s.resetAssistantText = true;
+			return true;
+		}
+		const normalized = stripLeadingNl ? chunk.replace(/^(?:\r?\n)+/, "") : chunk;
+		if (!normalized.trim()) return false;
+		s.lastAssistantText = cut(normalized, 16384);
+		s.resetAssistantText = false;
+		s.lastAssistantTextCapped = normalized.length >= 16384;
+		return true;
+	};
+	const flushAssistantText = (s) => {
+		const leak = s.assistantLeak;
+		if (leak.mode === "text" && leak.held && !(leak.heldBlank && !(s.lastAssistantText && !s.resetAssistantText))) appendAssistantChunk(s, leak.held, leak.afterLeak);
+		s.assistantLeak = createLeakScanner();
+	};
+	const readAssistantText = (s) => {
+		const leak = s.assistantLeak;
+		if (leak.mode !== "text" || !leak.held) return s.lastAssistantText;
+		if (Boolean(s.lastAssistantText && !s.resetAssistantText)) return s.lastAssistantTextCapped ? s.lastAssistantText : cut(s.lastAssistantText + leak.held, 16384);
+		if (leak.heldBlank) return s.lastAssistantText;
+		const normalized = leak.afterLeak ? leak.held.replace(/^(?:\r?\n)+/, "") : leak.held;
+		return normalized.trim() ? cut(normalized, 16384) : s.lastAssistantText;
+	};
+	const trackAssistantText = (s, data) => {
+		const kind = data.sessionUpdate;
+		if ((kind === "agent_message" || kind === "agent_message_chunk") && typeof data.content?.text === "string" && data.content.text) s.assistantLeak = stepLeakScanner(s.assistantLeak, data.content.text, 0, () => Boolean(s.lastAssistantText && !s.resetAssistantText), (text, stripLeadingNl) => appendAssistantChunk(s, text, stripLeadingNl), void 0, 0).state;
+		else if (kind === "tool_call") {
+			flushAssistantText(s);
+			s.resetAssistantText = true;
+		}
 	};
 	const parkFrame = (s, data, fallback) => {
 		if (data.sessionUpdate === "config_option_update") learn(s, data.configOptions, fallback);
@@ -12348,11 +14802,12 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 			if (!disposed) warning("cancel")(err);
 		});
 	};
-	const finishRec = (rec, outcome, error, term) => rec({
+	const finishRec = (rec, outcome, error, term, keepCommands) => rec({
 		type: "finish",
 		outcome,
 		...error && { error },
-		...term && { terminalizeSubagents: true }
+		...term && { terminalizeSubagents: true },
+		...keepCommands && { keepCommands: true }
 	});
 	const closeUnhealthy = (s) => closeSlot(s, "unhealthy");
 	function closeIdle(p) {
@@ -12397,17 +14852,22 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 		});
 		return s.close;
 	}
-	function parkWait(s, setup, settle) {
+	function parkWait(s, setup, settle, signal) {
+		if (signal?.aborted) return Promise.resolve(settle(false));
 		return new Promise((resolve) => {
 			let settled = false, cleanup;
-			const done = (active) => {
+			const done = (active, cancelled = false) => {
 				if (settled) return;
 				settled = true;
 				clearTimeout(timer);
+				signal?.removeEventListener("abort", onAbort);
 				cleanup?.();
+				if (cancelled) s.ctrl.onHeldCancelled(now(), crypto.randomUUID(), s.heldPermissions.size > 0 || s.heldCalls.size > 0);
 				resolve(settle(active));
 			};
+			const onAbort = () => done(false, true);
 			const timer = setTimeout(() => done(false), PARK_REQUEST_MS);
+			signal?.addEventListener("abort", onAbort, { once: true });
 			cleanup = setup(done);
 			invalidateBaseline(s);
 			s.ctrl.onHeldRequest(now());
@@ -12430,14 +14890,14 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 		entry.result = result;
 		return result;
 	}
-	function holdPermission(s) {
+	function holdPermission(s, signal) {
 		if (!(s.ctrl.parked || s.ctrl.phase === "acquiring") || !s.ctrl.parking?.supportsWake) return Promise.resolve(false);
 		return parkWait(s, (done) => {
 			s.heldPermissions.add(done);
 			return () => {
 				s.heldPermissions.delete(done);
 			};
-		}, (active) => active);
+		}, (active) => active, signal);
 	}
 	function captureBaseline(s, includeUser) {
 		if (!host.sessionFiles || disposed) return;
@@ -12462,9 +14922,10 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 	function park(s, carry, wakes) {
 		saveCost(s);
 		s.tools = s.handler = s.disconnect = s.progress = void 0;
+		flushAssistantText(s);
 		s.resetAssistantText = true;
 		const supportsWake = !!host.wake && supportsPostPromptStream(s.proc.version);
-		s.proc.rpc.holdPermissions(s.id, supportsWake ? () => holdPermission(s) : void 0);
+		s.proc.rpc.holdPermissions(s.id, supportsWake ? (signal) => holdPermission(s, signal) : void 0);
 		s.frame = (frame) => {
 			if (!handleMetaFrame(s, frame)) parkFrame(s, frame);
 		};
@@ -12530,23 +14991,42 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 		const errorCode = turnFolderErrorCode(err);
 		const verification = !errorCode ? verificationChallenge(err) : void 0;
 		if (verification && generation !== void 0) account.noteVerification(generation, verification.url);
-		const signIn = !errorCode && !verification && isSignInRequired(err), cleared = signIn && generation !== void 0 ? account.invalidate(generation) : void 0;
+		const authOffline = !errorCode && !verification && err instanceof AuthOfflineError;
+		const signIn = !errorCode && !verification && !authOffline && isSignInRequired(err), cleared = signIn && generation !== void 0 ? account.invalidate(generation) : void 0;
 		const signedOut = signIn || err instanceof AccountChanged && err.lost;
 		const detail = signIn ? signInDetail(err) : "";
 		const exitFailure = err instanceof ProcessExited ? classifyProcessExit(err.code, err.stderr) : void 0;
+		const wrongArch = !exitFailure && isWrongArchError(err);
+		const permDenied = !exitFailure && !wrongArch && isPermissionDeniedError(err);
 		const mcpInit = isMcpInitFailure(err);
-		const diskFull = !exitFailure && !mcpInit && isDiskFullError(err);
-		const base = errorCode ? err instanceof Error && err.message ? err.message : TURN_FOLDER_MESSAGES[errorCode] : verification ? copy.error.accountVerification : signIn ? detail ? `${copy.error.signInRequired} ${detail}` : copy.error.signInRequired : exitFailure ? exitFailure.message : mcpInit ? copy.error.mcpServerInitFailed : diskFull ? copy.error.diskFull : err instanceof AgyError ? err.message : copy.error.turnFailed;
+		const diskFull = !exitFailure && !wrongArch && !permDenied && !mcpInit && isDiskFullError(err);
+		const acpQuota = !errorCode && !verification && !signIn && !authOffline && err instanceof AcpError && err.code === -32003 ? classifyAcpRpcError(err.code, err.data, acpErrorText(err), now()) : void 0;
+		const base = errorCode ? err instanceof Error && err.message ? err.message : TURN_FOLDER_MESSAGES[errorCode] : verification ? copy.error.accountVerification : authOffline ? copy.error.authOffline : signIn ? detail ? `${copy.error.signInRequired} ${detail}` : copy.error.signInRequired : exitFailure ? exitFailure.message : wrongArch ? copy.error.wrongArchitecture : permDenied ? copy.error.permissionDenied : mcpInit ? copy.error.mcpServerInitFailed : diskFull ? copy.error.diskFull : acpQuota ? acpQuota.message : err instanceof AgyError ? err.message : copy.error.turnFailed;
 		const message = errorCode ? base : copy.error.withSettingsLink(base, signInLink);
 		const failedModel = err instanceof ModelUnavailableError ? err.model.trim() : "";
+		const acpText = err instanceof AcpError ? acpErrorText(err) : "";
 		return {
 			message,
 			errorCode,
 			signedOut,
+			connectionLost: !signedOut && !verification && !errorCode && (authOffline || (err instanceof TurnProviderError ? err.connectionLost : err instanceof AcpError ? !acpQuota && !exitFailure && !wrongArch && !permDenied && !mcpInit && !diskFull && !hasHttpStatus(acpText, void 0, err.data) && isConnectionLostMessage(acpText) : isConnectionLostMessage(base))),
 			failedModel: failedModel && failedModel.length <= 200 ? failedModel : void 0,
 			notify: !(err instanceof AccountChanged || err instanceof AccountChanging || signIn && cleared === false),
 			stopped: err instanceof AccountChanged && !err.lost
 		};
+	}
+	async function resolveUnconfirmedSignIn(err, generation, signal) {
+		if (!isAmbiguousSignInError(err)) return err;
+		if (signal?.aborted || disposed) return err;
+		const fallback = err instanceof UnconfirmedSignInRequired && err.fallbackError !== void 0 ? err.fallbackError : new AgyError(copy.error.turnFailed);
+		if (generation !== void 0 && generation !== account.generation) return new AccountChanged(account.lastChange === "lost");
+		if (generation === void 0) return fallback;
+		const status = await account.confirmSignedOut(generation, signal);
+		if (signal?.aborted || disposed) return err;
+		if (generation !== account.generation) return new AccountChanged(account.lastChange === "lost");
+		if (status === "offline") return new AuthOfflineError();
+		if (status === "signed-out") return err instanceof UnconfirmedSignInRequired ? err.causeError : err;
+		return fallback;
 	}
 	function scanMcp(proc, signal) {
 		const path = proc.profile;
@@ -12616,7 +15096,7 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 				const released = releasedCommands(slot.ctrl.parking?.carryover, at);
 				const task = async (sig) => {
 					if (slot.baselineTask) await withSignal(slot.baselineTask, sig);
-					return files.live(id, sig, slot.baseline, proc.startedAt, now(), released);
+					return files.live(id, sig, slot.baseline, proc.startedAt, now(), released, slot.turnPromptSentAt);
 				};
 				deadline(proc.rpc.gone, HOLD_PROBE_TIMEOUT_MS, task).catch(() => "unknown").then((work) => {
 					if (warm.get(lane) === slot) ctrl.onLiveWork(probe, now(), work);
@@ -12650,12 +15130,14 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 			cost: metrics?.cost ?? (savedCost !== void 0 && Number.isFinite(savedCost) && savedCost >= 0 ? savedCost : void 0),
 			compactions: metrics?.compactions ?? 0,
 			coveredCompactions: 0,
+			modelBound: false,
 			mcpReady: mcp ? startMcpWait(id, mcp, proc.rpc.gone) : void 0,
 			hookEffects: pending?.hookEffects ?? /* @__PURE__ */ new Map(),
 			pendingHookNotices: pending?.notices ?? [],
 			lastAssistantText: pending?.lastAssistantText ?? "",
 			resetAssistantText: pending?.resetAssistantText ?? false,
 			lastAssistantTextCapped: pending?.lastAssistantTextCapped ?? false,
+			assistantLeak: pending?.assistantLeak ?? createLeakScanner(),
 			heldCalls: /* @__PURE__ */ new Map(),
 			heldPermissions: /* @__PURE__ */ new Set(),
 			outlivingSteers: 0,
@@ -12702,6 +15184,8 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 		try {
 			await proc.rpc.call("authenticate", { methodId: proc.authMethod ?? proc.auth.method }, signal);
 		} catch (err) {
+			const offline = await upgradeAuthOffline(setupFolder, proc.folder?.folder, err, signal);
+			if (offline instanceof AuthOfflineError) throw offline;
 			if (usesBrowser(proc.auth.method) && signal.reason instanceof SetupTimeoutError) throw new SignInRequired();
 			throw authFailure(err);
 		}
@@ -12803,15 +15287,17 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 		try {
 			if (req.event === "stop") {
 				if (!isSubagent) {
+					if (session?.compacting) return HOOK_EMPTY;
+					const lastAssistant = readAssistantText(target);
 					const res = await dispatch("Stop", {
 						session_id: target.id,
 						cwd: target.cwd,
 						hook_event_name: "Stop",
 						...transcriptPath && { transcript_path: transcriptPath },
 						stop_hook_active: req.input.continuationActive === true,
-						...target.lastAssistantText && { last_assistant_message: target.lastAssistantText }
+						...lastAssistant && { last_assistant_message: lastAssistant }
 					});
-					const translated = res.ok ? translateStopOutput(res.output) : HOOK_EMPTY;
+					const translated = res.ok ? translateStopOutput(res.output, req.input) : HOOK_EMPTY;
 					const textTarget = session ?? proc.sessions.get(target.id) ?? target;
 					if (translated.decision === "continue") {
 						clearAssistantText(textTarget);
@@ -12828,7 +15314,7 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 						...transcriptPath && { transcript_path: transcriptPath },
 						stop_hook_active: req.input.continuationActive === true
 					});
-					const translated = res.ok ? translateStopOutput(res.output) : HOOK_EMPTY;
+					const translated = res.ok ? translateStopOutput(res.output, req.input) : HOOK_EMPTY;
 					if (translated.decision !== "continue") target.hookEffects.delete(scopeId);
 					return translated;
 				}
@@ -12968,7 +15454,9 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 					if (!mayClear(done)) throw new AgyError(copy.error.profileFailed);
 				}
 			}
-			const [launch, bridge] = await Promise.all([account.launch(proc.auth, signal, {
+			const bridge = await ensureHookBridge(signal);
+			if (!bridge) throw cancellation();
+			const launch = await account.launch(proc.auth, signal, {
 				extra: [
 					"--process-per-session",
 					"--dangerously-skip-permissions",
@@ -12976,8 +15464,7 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 					cwd
 				],
 				plan
-			}), ensureHookBridge(signal)]);
-			if (!bridge) throw cancellation();
+			});
 			const secret = crypto.randomUUID();
 			proc.hookSecret = secret;
 			proc.hookUrl = bridge.url;
@@ -13002,7 +15489,12 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 				throw new Retired();
 			}
 			if (outdatedAcpVersion(proc.version)) throw new AgyError(copy.status.outdated(proc.version ?? ""));
-			await authenticate(proc, signal);
+			try {
+				await authenticate(proc, signal);
+			} catch (err) {
+				if (isSignInRequired(err) && !(err instanceof SignInRequired && AUTH_GRANT_RE.test(err.detail)) && !(err instanceof AcpError && AUTH_GRANT_RE.test(acpErrorText(err)))) throw new UnconfirmedSignInRequired(err);
+				throw err;
+			}
 			if (proc.phase !== "starting" || hookBridge.phase !== "open" || hookBridge.server.url !== proc.hookUrl) {
 				proc.phase = "draining_leaked";
 				throw new Retired();
@@ -13046,7 +15538,7 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 			evict(proc, "replaced");
 			proc = void 0;
 		}
-		if (proc && proc.auth.method === "agent-platform" && !waking && proc.phase === "ready" && now() - proc.startedAt >= 27e5) {
+		if (proc && proc.auth.method === "agent-platform" && needsAdcAgeRecycle(proc.version) && !waking && proc.phase === "ready" && now() - proc.startedAt >= 27e5) {
 			if (!(isProcessInUse(proc, runs, reservations, run) || [...proc.sessions.values()].some((s) => s.ctrl.phase !== "closed" && !isQuietSlot(s)))) {
 				retireProc(proc);
 				for (const s of [...proc.sessions.values()]) if (s.ctrl.parked) closeSlot(s, "replaced");
@@ -13059,6 +15551,7 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 			let created;
 			const rpc = createAcp(({ sessionId, update, _meta }) => {
 				if (!update || typeof update !== "object") return;
+				created.resumingReset.get(sessionId)?.();
 				const replay = _meta?.isReplay === true, child = multiplexedChildSessionId(sessionId, update);
 				if (child !== void 0) {
 					if (!replay) for (const s of created.sessions.values()) s.progress?.(child, update);
@@ -13091,6 +15584,7 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 				if (created.hookSecret) hookProcs.delete(created.hookSecret);
 				created.pendingSessions.clear();
 				created.openHooks.clear();
+				created.resumingReset.clear();
 				evict(created, "unhealthy");
 				const folder = created.folder;
 				if (!disposed && wasActive && setupFolder && isCrashLogCandidate(reason)) created.crashProbe = {
@@ -13127,7 +15621,8 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 				pendingSessions: /* @__PURE__ */ new Map(),
 				openHooks: /* @__PURE__ */ new Map(),
 				updating: /* @__PURE__ */ new Map(),
-				openingMetrics: /* @__PURE__ */ new Map()
+				openingMetrics: /* @__PURE__ */ new Map(),
+				resumingReset: /* @__PURE__ */ new Map()
 			};
 			processes.add(proc);
 			proc.ready = initialize(proc, cwd, savedRow).catch(async (err) => {
@@ -13225,7 +15720,8 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 				notices: [],
 				lastAssistantText: "",
 				resetAssistantText: false,
-				lastAssistantTextCapped: false
+				lastAssistantTextCapped: false,
+				assistantLeak: createLeakScanner()
 			});
 		};
 		for (;;) {
@@ -13236,13 +15732,20 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 				addPending(cur.id);
 			}
 			try {
+				const resumeId = method === "session/resume" ? cur?.id : void 0;
+				const registerActivity = resumeId ? (reset) => {
+					proc.resumingReset.set(resumeId, reset);
+					return () => {
+						if (proc.resumingReset.get(resumeId) === reset) proc.resumingReset.delete(resumeId);
+					};
+				} : void 0;
 				const opening = setupCall(proc.rpc, method, cur ? {
 					...params,
 					sessionId: cur.id
 				} : params, void 0, () => {
 					if (!foreground(proc)) return new Retired();
 					requestedAt = now();
-				});
+				}, registerActivity);
 				opening.then((res) => {
 					const id = previous?.id ?? res.sessionId;
 					if (signal.aborted && typeof id === "string" && id) {
@@ -13286,9 +15789,17 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 					await reauthenticate(proc, signal);
 				} catch (reauthErr) {
 					signal.throwIfAborted();
-					if (reauthErr instanceof AccountVerificationRequired || reauthErr instanceof SignInRequired || reauthErr instanceof SetupTimeoutError || reauthErr instanceof ProcessExited || proc.rpc.gone.aborted || !(reauthErr instanceof AcpError || reauthErr instanceof AgyError)) throw reauthErr;
+					if (reauthErr instanceof AuthOfflineError || reauthErr instanceof AccountVerificationRequired || reauthErr instanceof SetupTimeoutError || reauthErr instanceof ProcessExited || proc.rpc.gone.aborted || !(reauthErr instanceof AcpError || reauthErr instanceof AgyError)) throw reauthErr;
+					if (reauthErr instanceof SignInRequired) {
+						if (AUTH_GRANT_RE.test(reauthErr.detail)) throw reauthErr;
+						throw new UnconfirmedSignInRequired(reauthErr);
+					}
+					if (reauthErr instanceof AcpError && isSignInRequired(reauthErr)) {
+						if (AUTH_GRANT_RE.test(acpErrorText(reauthErr))) throw reauthErr;
+						throw new UnconfirmedSignInRequired(reauthErr);
+					}
 					const authSuffix = reauthErr instanceof AgyError && reauthErr.message.startsWith(`${copy.error.authFailed} `) ? reauthErr.message.slice(copy.error.authFailed.length + 1) : reauthErr.message;
-					throw new SignInRequired(signInDetail(reauthErr) || safeAuthReason(authSuffix) || signInDetail(err));
+					throw new UnconfirmedSignInRequired(new SignInRequired(signInDetail(reauthErr) || safeAuthReason(authSuffix) || signInDetail(err)), reauthErr);
 				}
 				else {
 					if (!cur || compact) throw err;
@@ -13343,7 +15854,7 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 			const serve = withRoom(() => host.serve(async (message) => {
 				const req = message ?? {};
 				if (req.method === "notifications/cancelled") {
-					slot?.heldCalls.get(req.params?.requestId)?.release(false);
+					slot?.heldCalls.get(req.params?.requestId)?.release(false, true);
 					return;
 				}
 				if (req.method !== "tools/call") return trackTool(run.member, (slot?.handler ?? fallback)(message));
@@ -13394,43 +15905,54 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 		}
 	}
 	async function applySettings(slot, delivery, signal, allowRetiring = false, fresh = false, resumed = false) {
-		const { model, effort } = selected(delivery);
-		for (const [cat, explicit] of [["model", model], ["thought_level", effort]]) {
-			const row = slot.options.find((o) => o.category === cat), offered = choices(row?.options);
-			const key = cat === "model" ? cat : `${cat}/${optVal(slot, "model") ?? ""}`;
-			if (row && slot.defaults[key] === void 0) slot.defaults[key] = row.currentValue;
-			const val = explicit || slot.defaults[key];
-			if (cat === "model" && !offered.length && (!!row || slot.options.length > 0 || fresh || resumed && !!explicit)) {
-				retireProc(slot.proc);
-				throw new AgyError(slot.proc.auth.method === "agent-platform" ? copy.error.catalogUnavailableAgentPlatform : copy.error.catalogUnavailable);
-			}
-			if (!val || row?.currentValue === val) continue;
-			const avail = offered.some((i) => i.id === val), action = settingOutcome(cat, !!explicit, avail);
-			if (action === "fail" || action === "set" && !row) throw cat === "model" ? new ModelUnavailableError(val) : new AgyError(copy.error.settingNotOffered);
-			if (action === "skip" || !row) {
-				if (!explicit) {
-					if (typeof row?.currentValue === "string") slot.defaults[key] = row.currentValue;
-					else delete slot.defaults[key];
+		const releasePerm = slot.proc.rpc.allowWhile(slot.id, signal);
+		try {
+			const { model, effort } = selected(delivery);
+			for (const [cat, explicit] of [["model", model], ["thought_level", effort]]) {
+				const row = slot.options.find((o) => o.category === cat), offered = choices(row?.options);
+				const key = cat === "model" ? cat : `${cat}/${optVal(slot, "model") ?? ""}`;
+				if (row && slot.defaults[key] === void 0) slot.defaults[key] = row.currentValue;
+				const val = explicit || slot.defaults[key];
+				if (cat === "model" && !offered.length && (!!row || slot.options.length > 0 || fresh || resumed && !!explicit)) {
+					retireProc(slot.proc);
+					throw new AgyError(slot.proc.auth.method === "agent-platform" ? copy.error.catalogUnavailableAgentPlatform : copy.error.catalogUnavailable);
 				}
-				continue;
+				const avail = offered.some((i) => i.id === val);
+				const bindModel = cat === "model" && !slot.modelBound && !!val && !!row && avail;
+				if (!val || row?.currentValue === val && !bindModel) {
+					if (cat === "model" && !!val && row?.currentValue === val) slot.modelBound = true;
+					continue;
+				}
+				const action = settingOutcome(cat, !!explicit, avail);
+				if (action === "fail" || action === "set" && !row) throw cat === "model" ? new ModelUnavailableError(val) : new AgyError(copy.error.settingNotOffered);
+				if (action === "skip" || !row) {
+					if (!explicit) {
+						if (typeof row?.currentValue === "string") slot.defaults[key] = row.currentValue;
+						else delete slot.defaults[key];
+					}
+					continue;
+				}
+				let resp;
+				try {
+					resp = await setupCall(slot.proc.rpc, "session/set_config_option", {
+						sessionId: slot.id,
+						configId: row.id,
+						value: val
+					}, signal, () => foreground(slot.proc) || allowRetiring && slot.proc.phase === "retiring" ? void 0 : new Retired());
+				} catch (err) {
+					if (settingOutcome(cat, !!explicit, avail, err) === "skip") continue;
+					if (action === "set" && err instanceof AcpError && err.code === -32602) throw cat === "model" ? new ModelUnavailableError(val) : new AgyError(copy.error.settingNotOffered);
+					throw err;
+				}
+				learn(slot, resp.configOptions);
+				if (slot.options.find((o) => o.id === row.id)?.currentValue !== val) {
+					const msg = action === "set" ? copy.error.settingNotOffered : copy.error.settingRejected;
+					throw cat === "model" ? new ModelUnavailableError(val, msg) : new AgyError(msg);
+				}
+				if (cat === "model") slot.modelBound = true;
 			}
-			let resp;
-			try {
-				resp = await setupCall(slot.proc.rpc, "session/set_config_option", {
-					sessionId: slot.id,
-					configId: row.id,
-					value: val
-				}, signal, () => foreground(slot.proc) || allowRetiring && slot.proc.phase === "retiring" ? void 0 : new Retired());
-			} catch (err) {
-				if (settingOutcome(cat, !!explicit, avail, err) === "skip") continue;
-				if (action === "set" && err instanceof AcpError && err.code === -32602) throw cat === "model" ? new ModelUnavailableError(val) : new AgyError(copy.error.settingNotOffered);
-				throw err;
-			}
-			learn(slot, resp.configOptions);
-			if (slot.options.find((o) => o.id === row.id)?.currentValue !== val) {
-				const msg = action === "set" ? copy.error.settingNotOffered : copy.error.settingRejected;
-				throw cat === "model" ? new ModelUnavailableError(val, msg) : new AgyError(msg);
-			}
+		} finally {
+			releasePerm();
 		}
 	}
 	async function drive(slot, run, ownerSignal, record, fulfilled) {
@@ -13510,15 +16032,21 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 				plannerFinal: row.plannerFinal ?? true
 			} : row;
 		}
+		async function resolveCompletedPlanner(last, turnSince, readSig) {
+			if (last?.type !== 17) return;
+			if (last.completedPlannerResponse !== void 0) return last.completedPlannerResponse;
+			if (!host.sessionFiles) return;
+			return hasTranscriptCompletedPlannerResponse(await files.transcript(id, readSig).catch(() => void 0), turnSince);
+		}
 		async function pendingReply(readSig, include) {
 			if (slot.baselineTask) await withSignal(slot.baselineTask, readSig).catch(() => void 0);
-			return files.pending(id, cwd, readSig, slot.baseline, include);
+			return files.pending(id, cwd, readSig, slot.baseline, include, slot.turnPromptSentAt);
 		}
 		function failTransport(error) {
 			if (!driving || completed || machine.retiring) return;
 			transport = { error };
 			if (!rpc.connected || lost?.aborted && !ownerSignal.aborted) run.terminalize = true;
-			const message = (error instanceof ProcessExited ? classifyProcessExit(error.code, error.stderr) : void 0)?.message ?? (isMcpInitFailure(error) ? copy.error.mcpServerInitFailed : error instanceof AgyError ? error.message : copy.error.processDisconnected);
+			const message = (error instanceof ProcessExited ? classifyProcessExit(error.code, error.stderr) : void 0)?.message ?? (isWrongArchError(error) ? copy.error.wrongArchitecture : isPermissionDeniedError(error) ? copy.error.permissionDenied : isMcpInitFailure(error) ? copy.error.mcpServerInitFailed : error instanceof AgyError ? error.message : copy.error.processDisconnected);
 			machine.onTransportFailed(now(), message);
 			if (!completed) {
 				completed = true;
@@ -13587,7 +16115,7 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 				const after = await probeLog(since, s, turnSince);
 				if (!after || after.max <= since || after.type !== 15 || after.status !== 3) return { after };
 				if (slot.baselineTask) await withSignal(slot.baselineTask, s).catch(() => void 0);
-				const [inboxRes, swarmRes] = await Promise.all([files.pendingState(id, cwd, s, slot.baseline, inc).catch(() => ({
+				const [inboxRes, swarmRes] = await Promise.all([files.pendingState(id, cwd, s, slot.baseline, inc, slot.turnPromptSentAt).catch(() => ({
 					status: "unknown",
 					transcript: void 0
 				})), files.swarmProgress(id, s, proc.startedAt).catch(() => ({ status: "unknown" }))]);
@@ -13684,9 +16212,23 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 			}, (res) => machine.onHookContinueBaseline(seq, now(), res ?? { status: "failed" }), false),
 			probeHoldLog: (seq, since, turnSince) => {
 				const base = machine.holdBaseline;
-				runProbe((s) => probeLog(since, s, turnSince), (log) => {
+				runProbe(async (s) => {
+					const log = await probeLog(since, s, turnSince);
+					const row = base && logStepAfter(base, log);
+					return {
+						log,
+						completedPlanner: row?.type === 17 ? await resolveCompletedPlanner(row, turnSince, s) : void 0
+					};
+				}, (res) => {
+					const log = res?.log;
 					if (log) slot.log = log;
-					machine.onHoldLog(seq, now(), log, turnFailure("end_turn", base && logStepAfter(base, log), now(), answeredPreviously(), model()));
+					const err = turnFailure("end_turn", base && logStepAfter(base, log), now(), answeredPreviously(), model(), res?.completedPlanner);
+					const reusable = isReusableFailure(err);
+					if (reusable) keepAlive = true;
+					machine.onHoldLog(seq, now(), log, reusable && err ? {
+						...err,
+						keepProcess: true
+					} : err);
 				});
 			},
 			probePendingReply: (seq, inc) => runProbe((s) => pendingReply(s, inc), (v) => machine.onReplyProbe(seq, now(), !!v)),
@@ -13696,6 +16238,11 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 			captureBaseline: (inc) => {
 				if (run.place && !run.ephemeral) captureBaseline(slot, inc);
 			},
+			onAwaitingResume: () => record({
+				type: "notice",
+				severity: "info",
+				title: copy.activity.retryingAuth
+			}),
 			sendContinue: () => {
 				const prev = machine.promptSeq;
 				submit([{
@@ -13710,7 +16257,7 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 				submit([{
 					type: "text",
 					text: copy.followUpPrompt
-				}]).catch(failTransport);
+				}], { followUp: true }).catch(failTransport);
 			},
 			requireRestart: () => retireProc(proc),
 			terminalizeTools: (ids, status) => {
@@ -13792,8 +16339,15 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 			const out = observations.get(machine.promptSeq), kind = data.sessionUpdate;
 			if (out) {
 				if (AGENT_TEXT_UPDATES.has(kind) && data.content != null) {
-					out.output ||= typeof data.content.text === "string" ? !!data.content.text.trim() : data.content.type !== "text";
-					if ((kind === "agent_message" || kind === "agent_message_chunk") && typeof data.content.text === "string" && out.text.length < 512) out.text += data.content.text;
+					const isThought = kind === "agent_thought" || kind === "agent_thought_chunk";
+					const isMsg = kind === "agent_message" || kind === "agent_message_chunk";
+					const hasText = typeof data.content.text === "string" ? !!data.content.text.trim() : data.content.type !== "text";
+					out.output ||= hasText;
+					if (isThought && hasText) out.sawThought = true;
+					if (isMsg && typeof data.content.text === "string") {
+						if (data.content.text.length > 0 && !data.content.text.trim()) out.sawBlankMessage = true;
+						if (out.text.length < 512) out.text += data.content.text;
+					}
 				}
 				if (isToolUpdateKind(kind)) out.output = out.tool = true;
 				if (kind === "plan" || kind === "plan_update") out.output = true;
@@ -13871,6 +16425,8 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 				slash: slashCommand,
 				output: false,
 				tool: false,
+				sawBlankMessage: false,
+				sawThought: false,
 				text: "",
 				usage: false,
 				previousCost: 0
@@ -13883,12 +16439,13 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 				observations.set(seq, prompt);
 				for (const k of observations.keys()) if (k !== machine.promptSeq && k !== seq && !machine.hasPriorPrompt(k)) observations.delete(k);
 				if (!deferredStart) clearAssistantText(slot);
+				if (!compact && !hooks.human && hooks.continuation === void 0 && !hooks.followUp) slot.turnPromptSentAt = now();
 				started = active = true;
 				machine.onPromptStarted(now(), seq, before, hooks.human);
 			};
 			const deferredStart = started && hooks.delivery !== void 0;
 			if (!deferredStart) begin();
-			const admissionTimer = deferredStart ? setTimeout(() => abort.abort(new AgyError(copy.error.silent)), PROMPT_SILENCE_MS) : void 0;
+			const cancelAdmission = deferredStart ? scheduleSleepAware(() => abort.abort(new AgyError(copy.error.silent)), PROMPT_SILENCE_MS, now) : void 0;
 			const write = { confirmed: false };
 			let resolveWritten;
 			const outgoing = new Promise((r) => {
@@ -13910,7 +16467,7 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 				hooks.written?.(() => abort.abort(new PromptSkipped(false)), seq);
 				resolveWritten();
 			}, () => {
-				clearTimeout(admissionTimer);
+				cancelAdmission?.();
 				if (signal.aborted || completed || machine.inactive) return new PromptSkipped(false);
 				if (hooks.delivery?.current() === false) return new PromptSkipped(true);
 				if (hooks.canWrite?.() === false) return hooks.human ? new PromptSkipped(false) : new Retired();
@@ -13936,20 +16493,24 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 					if (ownerSignal.aborted || res.stopReason === "cancelled") return machine.onPromptSettled(seq, now(), res.stopReason, { requested: ownerSignal.aborted });
 					if (res.stopReason === "error") {
 						const raw = typeof res.error?.message === "string" ? res.error.message : "";
-						const classified = raw ? classifyErrorText(raw, now(), submittedModel) : void 0;
+						const classified = raw ? classifyErrorText(raw, now(), submittedModel, res.error) : void 0;
 						if (classified?.signInRequired) return failTransport(new SignInRequired(classified.detail));
+						const keepProcess = !!classified && isReusableFailure(classified);
+						if (keepProcess) keepAlive = true;
 						return machine.onPromptSettled(seq, now(), "error", classified ? {
 							failure: classified,
-							keepProcess: !classified.broken && !classified.retry
+							keepProcess
 						} : { errorMessage: raw ? providerFailureMessage(raw) : void 0 });
 					}
 					machine.onPromptWireSettled(seq);
 					readingOutcomes.add(seq);
 					(async () => {
-						const after = before ? await probe((s) => probeLog(before.max, s, logTurnStart(before, machine.firstBaseline))) : void 0;
+						const turnSince = before ? logTurnStart(before, machine.firstBaseline) : -1;
+						const after = before ? await probe((s) => probeLog(before.max, s, turnSince)) : void 0;
 						const last = before && logStepAfter(before, after), holdBaseline = after ?? before;
 						const ev = last ?? (before && after && (!before.inode || before.inode === after.inode) ? after : void 0);
-						let failure = turnFailure(res.stopReason, last, now(), answeredPreviously(), submittedModel);
+						const completedPlanner = last?.type === 17 ? await probe((s) => resolveCompletedPlanner(last, turnSince, s)) : void 0;
+						let failure = turnFailure(res.stopReason, last, now(), answeredPreviously(), submittedModel, completedPlanner);
 						let hasPending = false;
 						if (!failure && res.stopReason === "end_turn" && !isCorroboratedLostConnection({
 							text: prompt.text,
@@ -13971,7 +16532,8 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 								})) failure = {
 									message: copy.error.connectionLost,
 									broken: false,
-									retry: false
+									retry: false,
+									connectionLost: true
 								};
 								else if (!machine.hookTerminated && !hasPending && isSilentEmptyTurn({
 									sawOutput: prompt.output,
@@ -13987,9 +16549,14 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 							}
 							if (!failure && (!slashCommand || prompt.usage || hasUsage(res.usage))) providerConfirmed = true;
 							if (holdBaseline) slot.log = holdBaseline;
+							const blankReply = !failure && res.stopReason === "end_turn" && !slashCommand && (hooks.delivery ?? delivery)?.trigger.type === "mention" && prompt.sawBlankMessage && !prompt.sawThought && !prompt.output && !prompt.tool && !run.reply.posted;
+							const keepProcess = isReusableFailure(failure);
+							if (keepProcess) keepAlive = true;
 							machine.onPromptSettled(seq, now(), res.stopReason, {
 								failure,
-								holdBaseline
+								holdBaseline,
+								keepProcess,
+								blankReply
 							});
 						});
 					})().catch(failTransport).finally(() => {
@@ -14025,6 +16592,8 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 						prior.output ||= prompt.output;
 						prior.tool ||= prompt.tool;
 						prior.usage ||= prompt.usage;
+						prior.sawBlankMessage ||= prompt.sawBlankMessage;
+						prior.sawThought ||= prompt.sawThought;
 						prior.text = cut(prior.text + prompt.text, 512);
 					}
 					observations.delete(seq);
@@ -14037,7 +16606,7 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 							prev();
 							return;
 						}
-						if (livePrompts.get(restored)?.started || readingOutcomes.has(restored) || machine.phase === "holding" || machine.phase === "waiting_steers" || machine.phase === "probing_hold_outcome") return;
+						if (livePrompts.get(restored)?.started || readingOutcomes.has(restored) || machine.phase === "holding" || machine.phase === "waiting_steers" || machine.phase === "probing_hold_outcome" || machine.phase === "awaiting_resume") return;
 					}
 					return failTransport(err);
 				}
@@ -14050,23 +16619,24 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 					if (turnEnded) return;
 					if (hooks.continuation !== void 0) return machine.onContinuationFailed(seq, now(), rpc.connected && !lost?.aborted);
 					runInOrder(seq, () => {
-						if (finalErr instanceof AcpError && !blocked && !isSignInRequired(finalErr) && (finalErr.code === -32602 || finalErr.code === -32603)) {
+						if (finalErr instanceof AcpError && !blocked && !isSignInRequired(finalErr) && (finalErr.code === -32003 || finalErr.code === -32602 || finalErr.code === -32603)) {
 							if (isMcpInitFailure(finalErr)) {
 								keepAlive = true;
 								return machine.onPromptSettled(seq, now(), "error", {
 									failure: {
 										message: copy.error.mcpServerInitFailed,
 										broken: false,
-										retry: false
+										retry: false,
+										keepProcess: true
 									},
 									keepProcess: true
 								});
 							}
 							const rawText = acpErrorText(finalErr);
-							const classified = classifyErrorText(rawText, now(), submittedModel);
+							const classified = classifyAcpRpcError(finalErr.code, finalErr.data, rawText, now(), submittedModel);
 							if (classified?.signInRequired) return failTransport(new SignInRequired(classified.detail));
 							if (classified || finalErr.code === -32602) {
-								keepAlive = !classified || !classified.broken && !classified.retry;
+								keepAlive = !classified || isReusableFailure(classified);
 								if (classified && !(finalErr.code === -32602 && /^(?:invalid params|internal error|unknown error)$/i.test(classified.message))) return machine.onPromptSettled(seq, now(), "error", {
 									failure: classified,
 									keepProcess: keepAlive
@@ -14074,7 +16644,10 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 								const detail = rawText ? providerFailureMessage(rawText) : "";
 								const fallback = providerFailureMessage(finalErr.message);
 								const errorMessage = detail && !/^(?:invalid params|internal error|unknown error)$/i.test(detail) ? detail : fallback || copy.error.acpRejected(finalErr.method, finalErr.code);
-								return machine.onPromptSettled(seq, now(), "error", { errorMessage });
+								return machine.onPromptSettled(seq, now(), "error", {
+									errorMessage,
+									keepProcess: keepAlive
+								});
 							}
 						}
 						if (blocked) retireProc(proc);
@@ -14090,7 +16663,7 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 				if (err instanceof PromptSkipped) return err.withdrawn ? "withdrawn" : false;
 				throw err;
 			} finally {
-				clearTimeout(admissionTimer);
+				cancelAdmission?.();
 			}
 			return write.confirmed;
 		}
@@ -14111,8 +16684,8 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 			slot.outlivingSteers = Math.max(0, slot.outlivingSteers + (live ? 1 : -1));
 		};
 		const clearSteerTimer = (i) => {
-			clearTimeout(i.timer);
-			i.timer = void 0;
+			i.cancelTimer?.();
+			i.cancelTimer = void 0;
 		};
 		const dropSteerRes = (i) => {
 			if (reservations.delete(i.res)) changed();
@@ -14126,13 +16699,15 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 		const steerFailureInfo = (resp, err) => {
 			if (err !== void 0) return failureInfo(err, run.generation);
 			const rawErr = typeof resp?.error?.message === "string" ? resp.error.message : "";
-			const classified = rawErr ? classifyErrorText(rawErr) : void 0;
+			const classified = rawErr ? classifyErrorText(rawErr, void 0, void 0, resp?.error) : void 0;
 			if (classified?.verificationRequired) return failureInfo(new AccountVerificationRequired(classified.verificationUrl), run.generation);
-			return classified?.signInRequired ? failureInfo(new SignInRequired(classified.detail), run.generation) : {
+			if (classified?.signInRequired) return failureInfo(new SignInRequired(classified.detail), run.generation);
+			return {
 				message: classified?.message ?? (rawErr ? providerFailureMessage(rawErr) : copy.error.providerTurnFailed),
 				notify: false,
 				stopped: false,
-				signedOut: false
+				signedOut: false,
+				connectionLost: classified?.connectionLost ?? (!hasHttpStatus(rawErr, void 0, resp?.error) && isConnectionLostMessage(rawErr))
 			};
 		};
 		const releaseSteerLane = (i) => {
@@ -14366,14 +16941,15 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 							return;
 						}
 						const sections = parsePromptSections(built.text);
+						const opts = advertisedCommands(proc.updating.get(id) ?? slot.commands);
 						const accepted = await submit([
 							{
 								type: "text",
-								text: steerText(defuseSlashCommands(built.text, advertisedCommands(proc.updating.get(id) ?? slot.commands)))
+								text: steerText(defuseSlashCommands(built.text, opts, false))
 							},
 							...promptHook.additionalContext ? [{
 								type: "text",
-								text: promptHook.additionalContext
+								text: defuseQuotedSlashCommands(promptHook.additionalContext, opts)
 							}] : [],
 							...built.blocks
 						], {
@@ -14447,7 +17023,9 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 									item.state = "done";
 									if (!(resp?.stopReason === "error" || err instanceof AcpError || isSignInRequired(err) || isDiskFullError(err) || err instanceof ProcessExited && err.code !== 0 && err.code !== null) || current || disposed || ownerSignal.aborted || !next.current()) return;
 									(async () => {
-										const finalErr = err !== void 0 ? await upgradeProcDiskFull(proc, err) : void 0;
+										let finalErr = err !== void 0 ? await upgradeProcDiskFull(proc, err) : void 0;
+										if (finalErr !== void 0) finalErr = await upgradeAuthOffline(setupFolder, proc.folder?.folder, finalErr, ownerSignal);
+										if (finalErr !== void 0) finalErr = await resolveUnconfirmedSignIn(finalErr, run.generation, ownerSignal);
 										if (disposed || ownerSignal.aborted || !next.current()) return;
 										const info = steerFailureInfo(resp, finalErr);
 										if (info.stopped) return;
@@ -14479,10 +17057,13 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 									return;
 								}
 								item.resolve((async () => {
-									const finalErr = err !== void 0 ? await upgradeProcDiskFull(proc, err) : void 0;
+									let finalErr = err !== void 0 ? await upgradeProcDiskFull(proc, err) : void 0;
+									if (finalErr !== void 0) finalErr = await upgradeAuthOffline(setupFolder, proc.folder?.folder, finalErr, ownerSignal);
+									if (finalErr !== void 0) finalErr = await resolveUnconfirmedSignIn(finalErr, run.generation, ownerSignal);
+									if (disposed || ownerSignal.aborted) return stopped;
 									const info = steerFailureInfo(resp, finalErr);
 									if (turnEnded && !disposed && next.current()) await kit.reply(next.agent, nextPlace, info.message, { notifyOwner: info.notify }).catch(warning("failure reply"));
-									return info.stopped ? stopped : failedOut(info.message, info.signedOut, run.renewalAtStart);
+									return info.stopped ? stopped : failedOut(info.message, info.signedOut, run.renewalAtStart, void 0, info.connectionLost);
 								})());
 							}
 						});
@@ -14524,6 +17105,7 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 			};
 		}
 		try {
+			if (compact) slot.compacting = true;
 			signal.throwIfAborted();
 			rpc.gone.throwIfAborted();
 			if (delivery?.named && run.place?.topLevel && !run.ephemeral) slot.named = delivery.named;
@@ -14645,20 +17227,22 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 					signal.throwIfAborted();
 					if (!driving || completed || machine.inactive) return false;
 					const opts = advertisedCommands(proc.updating.get(id) ?? slot.commands);
-					const include = digest !== void 0 && sendInstructions(isSlashCommand(text), slot.compactions !== slot.coveredCompactions, slot.digest, digest);
+					const directOwner = delivery.trigger.type === "mention" && isDirectOwnerEvent(delivery.trigger.event, delivery.agent.owner);
+					const defusedText = defuseSlashCommands(text, opts, directOwner);
+					const include = digest !== void 0 && sendInstructions(isSlashCommand(defusedText), slot.compactions !== slot.coveredCompactions, slot.digest, digest);
 					const sections = parsePromptSections(text);
 					return submit([
+						{
+							type: "text",
+							text: defusedText
+						},
 						...include && instr !== void 0 ? [{
 							type: "text",
 							text: defuseQuotedSlashCommands(instr, opts)
 						}] : [],
-						{
-							type: "text",
-							text: defuseSlashCommands(text, opts)
-						},
 						...promptHook.additionalContext ? [{
 							type: "text",
-							text: promptHook.additionalContext
+							text: defuseQuotedSlashCommands(promptHook.additionalContext, opts)
 						}] : [],
 						...attachments
 					], {
@@ -14701,6 +17285,7 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 				if (final.failure?.signInRequired) throw new SignInRequired(final.failure.detail);
 				if (final.failure?.verificationRequired) throw new AccountVerificationRequired(final.failure.verificationUrl);
 				if (final.failure?.modelUnavailable) throw new ModelUnavailableError(final.failure.modelUnavailable, final.failure.message);
+				if (final.failure?.connectionLost !== void 0) throw new TurnProviderError(final.failure.message, final.failure.connectionLost);
 				throw new AgyError(final.failure?.message ?? copy.error.turnFailed);
 			}
 			if (providerConfirmed && run.generation !== void 0) account.clearVerification(run.generation, run.verificationAtStart);
@@ -14719,6 +17304,7 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 			if (final.hookTerminated) run.hookTerminated = true;
 			return finishResult({ ok: true }, (sent || !!compact) && !final.retired);
 		} finally {
+			if (compact) slot.compacting = false;
 			endedModel = model() ?? "";
 			driving = false;
 			turnEnded = true;
@@ -14734,7 +17320,7 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 			else {
 				for (const i of steerItems) syncSteerOutliving(i);
 				if (hasPendingWritten() && !ending?.detached && proc.phase === "retiring" && outlivingCleanup === "none") outlivingCleanup = "close";
-				for (const i of steerItems) if (i.state === "pending" && i.timer === void 0) i.timer = setTimeout(() => expireSteer(i), PROMPT_SILENCE_MS);
+				for (const i of steerItems) if (i.state === "pending" && i.cancelTimer === void 0) i.cancelTimer = scheduleSleepAware(() => expireSteer(i), PROMPT_SILENCE_MS, now);
 				flushSteers();
 			}
 			if (!sent) firstPrepared?.restore();
@@ -14752,7 +17338,7 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 					for (const entry of turnWirePrompts) if (slot.wirePrompts.has(entry)) entry.detachedTools = detachedIds;
 				}
 			}
-			if (!ending?.failure?.signInRequired && (ending?.reportBackground || keepAlive)) parkAfter(slot, true, signal, finalCarry, machine.wakes, run);
+			if (!ending?.failure?.signInRequired && (ending?.reportBackground || keepAlive) && parkAfter(slot, true, signal, finalCarry, machine.wakes, run) && ending?.outcome === "failed" && hasReleasedRunningCommand(finalCarry, now())) run.keepCommands = true;
 		}
 	}
 	async function execute(delivery, run, owner, record, standalone, usageWake) {
@@ -14821,7 +17407,7 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 					const promise = withRoom(() => host.serve(async (message) => {
 						const req = message ?? {};
 						if (req.method === "notifications/cancelled") {
-							boundSlot?.heldCalls.get(req.params?.requestId)?.release(false);
+							boundSlot?.heldCalls.get(req.params?.requestId)?.release(false, true);
 							return;
 						}
 						if (req.method !== "tools/call") return boundFallback ? trackTool(run.member, (boundSlot?.handler ?? boundFallback)(message)) : mcpError(req.id, "No active turn");
@@ -14905,6 +17491,13 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 			} catch (err) {
 				if (owner.aborted || disposed || !delivery.current() || run.generation !== account.generation) throw err;
 				err = await upgradeProcDiskFull(proc, err, owner);
+				if (err instanceof UnconfirmedSignInRequired) {
+					const offline = await upgradeAuthOffline(setupFolder, proc?.folder?.folder, err.causeError, owner);
+					if (offline instanceof AuthOfflineError) throw offline;
+				} else if (isSignInRequired(err)) {
+					const offline = await upgradeAuthOffline(setupFolder, proc?.folder?.folder, err, owner);
+					if (offline instanceof AuthOfflineError) throw offline;
+				}
 				if (owner.aborted || disposed || !delivery.current() || run.generation !== account.generation) throw err;
 				if (err instanceof ReplaceProcess && !retry && !run.ephemeral) {
 					forget(run.member, run.key, err.saved.id);
@@ -14988,8 +17581,13 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 					if (began) finishRec(record, "stopped", void 0, r.terminalize);
 					return stopped;
 				}
-				const info = failureInfo(r.folderFallback && !r.prompted && !turnFolderErrorCode(err) && !isSignInRequired(err) && !verificationChallenge(err) && !isDiskFullError(err) && !(err instanceof AccountChanged) && !(err instanceof AccountChanging) && !(err instanceof ModelUnavailableError) && !(err instanceof AttachmentError) ? new FallbackTurnError("fallback-session-unavailable") : err, r.generation);
-				if (began) finishRec(record, info.stopped ? "stopped" : "failed", info.stopped ? void 0 : info.message, r.terminalize);
+				err = await resolveUnconfirmedSignIn(err, r.generation, signal);
+				if (signal.aborted || disposed) {
+					if (began) finishRec(record, "stopped", void 0, r.terminalize);
+					return stopped;
+				}
+				const info = failureInfo(r.folderFallback && !r.prompted && !turnFolderErrorCode(err) && !isSignInRequired(err) && !(err instanceof AuthOfflineError) && !verificationChallenge(err) && !isDiskFullError(err) && !(err instanceof AccountChanged) && !(err instanceof AccountChanging) && !(err instanceof ModelUnavailableError) && !(err instanceof AttachmentError) ? new FallbackTurnError("fallback-session-unavailable") : err, r.generation);
+				if (began) finishRec(record, info.stopped ? "stopped" : "failed", info.stopped ? void 0 : info.message, r.terminalize, !info.stopped && r.keepCommands);
 				if (r.place) {
 					const activeOwner = r.owner ?? delivery;
 					const failedModel = usesSavedModel(activeOwner, config(activeOwner.config).model) ? info.failedModel : void 0;
@@ -15004,7 +17602,7 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 						warning("failure reply")(replyErr);
 					}
 				}
-				return info.stopped ? stopped : failedOut(info.message, info.signedOut, r.renewalAtStart, info.errorCode);
+				return info.stopped ? stopped : failedOut(info.message, info.signedOut, r.renewalAtStart, info.errorCode, info.connectionLost);
 			}
 		}, reserved);
 		delivery.interruptible?.(async () => {
@@ -15087,7 +17685,16 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 			parkAfter(slot, res.healthy, signal, res.carry, res.wakes);
 			return res.result;
 		} catch (err) {
-			if (!signal.aborted && !disposed) err = await upgradeProcDiskFull(proc, err, signal);
+			if (!signal.aborted && !disposed) {
+				err = await upgradeProcDiskFull(proc, err, signal);
+				if (err instanceof UnconfirmedSignInRequired) {
+					const offline = await upgradeAuthOffline(setupFolder, proc.folder?.folder, err.causeError, signal);
+					if (offline instanceof AuthOfflineError) throw offline;
+				} else if (isSignInRequired(err)) {
+					const offline = await upgradeAuthOffline(setupFolder, proc.folder?.folder, err, signal);
+					if (offline instanceof AuthOfflineError) throw offline;
+				}
+			}
 			if (isMissingSessionError(err)) {
 				forget(run.member, run.key, row.id);
 				throw new AgyError(copy.error.sessionUnavailable);
@@ -15235,9 +17842,14 @@ function createRuntime(host, account, kit, store, activity, signInLink = "") {
 						finishRec(record, "stopped");
 						return stopped;
 					}
-					const { message } = failureInfo(err, r.generation);
-					finishRec(record, "failed", message);
-					return failed(message);
+					err = await resolveUnconfirmedSignIn(err, r.generation, signal);
+					if (signal.aborted) {
+						finishRec(record, "stopped");
+						return stopped;
+					}
+					const info = failureInfo(err, r.generation);
+					finishRec(record, "failed", info.message);
+					return failed(info.message, info.signedOut, info.errorCode, info.connectionLost);
 				}
 			});
 			changed();
@@ -15472,7 +18084,10 @@ function apply(ctx) {
 	sync();
 	readiness.check();
 	let unregister, lastFocusCheck = 0;
-	ctx.effect(() => readiness.onInstalled(() => runtime.onBinaryUpdated()));
+	ctx.effect(() => readiness.onInstalled(() => {
+		runtime.onBinaryUpdated();
+		account.refreshIfStale?.(readiness.snapshot().version);
+	}));
 	ctx.effect(() => host.onProcessLimit?.(() => runtime.evictIdleProcess()) ?? (() => {}));
 	ctx.effect(() => {
 		const onFocus = () => {

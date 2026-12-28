@@ -1,5 +1,5 @@
 import { copy } from "./copy";
-import type { Json, StepOrigin, SwarmTool } from "./host";
+import type { Diff, Json, StepOrigin, SwarmTool } from "./host";
 export type { SwarmTool };
 
 export type Output = { text: string; cut: boolean };
@@ -10,6 +10,23 @@ export type ToolSnapshot = { name?: string; title?: string; kind?: string; path?
 const segmenter = typeof Intl?.Segmenter === "function" ? new Intl.Segmenter() : undefined;
 const high = /[\uD800-\uDBFF]/, low = /[\uDC00-\uDFFF]/, mark = /^[\p{M}\p{Grapheme_Extend}\p{Emoji_Modifier}\u0e33\u0eb3]/u;
 const lc = (s?: string) => s?.toLowerCase() ?? "";
+const isSinhalaConsonant = (c: number) => c >= 0x0d9a && c <= 0x0dc6;
+const isSinhalaConjunctBreak = (slice: string, pos: number) => {
+  if (pos < 3 || pos >= slice.length) return false;
+  const next = slice.charCodeAt(pos), prev = slice.charCodeAt(pos - 1), before = slice.charCodeAt(pos - 2);
+  return isSinhalaConsonant(next)
+    && (prev === 0x200d && before === 0x0dca || prev === 0x0dca && before === 0x200d)
+    && isSinhalaConsonant(slice.charCodeAt(pos - 3));
+};
+const continuesCluster = (slice: string, pos: number) => {
+  if (pos <= 0 || pos >= slice.length) return false;
+  if (mark.test(slice.slice(pos, pos + 2))) return true;
+  const prev = slice.charCodeAt(pos - 1), next = slice.charCodeAt(pos);
+  if (prev === 0x0e4d && next === 0x0e32 || prev === 0x0ecd && next === 0x0eb2) return true;
+  return isSinhalaConjunctBreak(slice, pos);
+};
+const detachSlice = (result: string, origLen: number, limit: number) =>
+  origLen > 2 * limit && result.length > 1 ? [result.slice(0, 1), result.slice(1)].join("") : result;
 const isAsciiBreak = (text: string, i: number) => {
   const a = text.charCodeAt(i - 1), b = text.charCodeAt(i);
   return a < 0x80 && b < 0x80 && !(a === 0x0d && b === 0x0a);
@@ -19,7 +36,7 @@ function trimTo(text: string, limit: number, tail: boolean) {
   if (!(limit > 0)) return "";
   if (text.length <= limit) return text;
   const at = tail ? text.length - limit : limit;
-  if (isAsciiBreak(text, at)) return tail ? text.slice(at) : text.slice(0, at);
+  if (isAsciiBreak(text, at)) return detachSlice(tail ? text.slice(at) : text.slice(0, at), text.length, limit);
   let start = at - 1;
   while (start > 0 && !isAsciiBreak(text, start)) start--;
   let end = at + 1;
@@ -30,17 +47,21 @@ function trimTo(text: string, limit: number, tail: boolean) {
   if (tail) {
     if (hit && hit.index < pos) pos = hit.index + hit.segment.length;
     else if (!segs && low.test(slice.charAt(pos))) pos++;
-    while (pos < slice.length && mark.test(slice.slice(pos, pos + 2))) {
+    while (continuesCluster(slice, pos)) {
       pos += segs?.containing(pos)?.segment.length ?? (high.test(slice.charAt(pos)) && low.test(slice.charAt(pos + 1)) ? 2 : 1);
     }
-    return text.slice(start + pos);
+    return detachSlice(text.slice(start + pos), text.length, limit);
   }
   if (hit) pos = hit.index;
   else if (!segs && high.test(slice.charAt(pos - 1))) pos--;
-  while (pos > 0 && mark.test(slice.slice(pos, pos + 2))) {
-    pos = segs ? segs.containing(pos - 1)?.index ?? 0 : pos - (low.test(slice.charAt(pos - 1)) && high.test(slice.charAt(pos - 2)) ? 2 : 1);
+  while (continuesCluster(slice, pos)) {
+    pos = segs
+      ? segs.containing(pos - 1)?.index ?? 0
+      : isSinhalaConjunctBreak(slice, pos)
+        ? pos - 3
+        : pos - (low.test(slice.charAt(pos - 1)) && high.test(slice.charAt(pos - 2)) ? 2 : 1);
   }
-  return text.slice(0, start + pos);
+  return detachSlice(text.slice(0, start + pos), text.length, limit);
 }
 export const cut = (text: string, limit: number) => trimTo(text, limit, false);
 export const cutTail = (text: string, limit: number) => trimTo(text, limit, true);
@@ -855,14 +876,68 @@ export function boundedValue(value: unknown) {
   return { value: visit(value, 0), cut: cutAny };
 }
 
+const UNSAFE_QUOTED_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+function unwrapQuotedKey(key: string) {
+  if (key.length < 2 || !key.startsWith('"') || !key.endsWith('"')) return key;
+  try {
+    const parsed: unknown = JSON.parse(key);
+    return typeof parsed === "string" && !UNSAFE_QUOTED_KEYS.has(parsed) ? parsed : key;
+  } catch (e) {
+    if (!(e instanceof SyntaxError)) throw e;
+    return key;
+  }
+}
+export function unwrapQuotedKeys(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    let changed = false;
+    const out = value.map(item => {
+      const next = unwrapQuotedKeys(item);
+      if (next !== item) changed = true;
+      return next;
+    });
+    return changed ? out : value;
+  }
+  const obj = fields(value);
+  if (!obj) return value;
+  const keys = Object.keys(obj);
+  const nextVals: unknown[] = new Array(keys.length);
+  const nextKeys: string[] = new Array(keys.length);
+  const seen = new Set<string>();
+  let keyChanged = false, valChanged = false, collision = false;
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i]!, origVal = obj[k];
+    const v = unwrapQuotedKeys(origVal);
+    if (v !== origVal) valChanged = true;
+    nextVals[i] = v;
+    const nk = unwrapQuotedKey(k);
+    if (nk !== k) keyChanged = true;
+    if (seen.has(nk)) collision = true;
+    seen.add(nk);
+    nextKeys[i] = nk;
+  }
+  const useUnwrapped = keyChanged && !collision;
+  if (!useUnwrapped && !valChanged) return value;
+  const out: Record<string, unknown> = {};
+  for (let i = 0; i < keys.length; i++) {
+    Object.defineProperty(out, useUnwrapped ? nextKeys[i]! : keys[i]!, {
+      value: nextVals[i],
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return out;
+}
+
 export const TOOL_CALL = "tool_call";
 export function unwrapToolCall(call: BuzzCall): BuzzCall {
+  const canonicalInput = call.input === undefined ? undefined : unwrapQuotedKeys(call.input);
   if (call.tool === TOOL_CALL) {
-    const outer = fields(call.input), inner = typeof outer?.name === "string" ? outer : fields(outer?.arguments) ?? fields(outer?.tool_input);
+    const outer = fields(canonicalInput), inner = typeof outer?.name === "string" ? outer : fields(outer?.arguments) ?? fields(outer?.tool_input);
     const name = typeof inner?.name === "string" ? inner.name.trim() : "";
     if (name && name !== TOOL_CALL) return { tool: name, input: fields(inner?.arguments) ?? {} };
   }
-  return call;
+  return { tool: call.tool, input: canonicalInput };
 }
 export function proxiedBuzzCall(value: unknown) {
   const { ServerName, ToolName, Arguments } = fields(value) ?? {};
@@ -975,7 +1050,7 @@ export function updateStepsPlans() {
   };
 }
 
-const shell = /^(?:\S*\/)?(?:ba|z)?sh\s+-l?c\s+(['"])([\s\S]*)\1$/;
+const shell = /^(?:\S*\/)?(?:(?:ba|z|da|a|k)?sh\s+(?:-(?!-)[A-Za-z]+\s+)*-[A-Za-z]*c|fish\s+(?:-(?!-)[A-Za-z]+\s+)*(?:-c|--command))\s+(['"])([\s\S]*)\1$/;
 export function unwrapShellCommand(command: string) {
   const text = command.trim(), m = shell.exec(text);
   if (!m) return text;
@@ -988,11 +1063,77 @@ export function extractCommandTitle(input: unknown, output?: unknown) {
   return unwrapped ? cap(unwrapped, 240) : undefined;
 }
 const lookups = ["Query", "query"], patterns = ["Pattern", "pattern"];
+const searchTargets = ["SearchPath", "DirectoryPath", "SearchDirectory", "path", "Path", "directory", "dir"];
+const searchGlobs = ["glob", "Glob", "include", "Include", "includes", "Includes", "file_pattern", "filePattern"];
+function searchScope(input: unknown, keys: readonly string[], basename: boolean) {
+  const obj = fields(input);
+  if (!obj) return;
+  for (const k of keys) {
+    const raw = obj[k];
+    if (typeof raw === "string") {
+      const v = clean(raw);
+      if (!v) continue;
+      if (!basename) return v;
+      const seg = v.split(/[\\/]/).filter(p => p.length > 0 && p !== ".").at(-1);
+      if (seg) return seg;
+    } else if (!basename && Array.isArray(raw)) {
+      const items = raw.map(clean).filter((v): v is string => !!v);
+      if (items.length) return items.join(", ");
+    }
+  }
+}
 export function extractSearchTitle(name: string | undefined, input: unknown) {
   const tool = lc(name?.trim()), grep = tool === "grep" || tool === "grep_search";
   if (!grep && tool !== "find_by_name" && tool !== "glob") return;
-  const q = first(input, grep ? [...lookups, ...patterns] : [...patterns, ...lookups]);
-  return q ? cap(q, 160) : grep ? "Grep" : "files";
+  const q = first(input, grep ? [...lookups, ...patterns] : [...patterns, "Glob", "glob", ...lookups]);
+  const target = searchScope(input, searchTargets, true);
+  const scope = grep ? target ?? searchScope(input, searchGlobs, false) : target;
+  if (q && scope) return cap(`${q} in ${scope}`, 160);
+  if (q) return cap(q, 160);
+  if (scope) return cap(`${grep ? "Grep" : "files"} in ${scope}`, 160);
+  return grep ? "Grep" : "files";
+}
+
+const DIFF_TOOL_NAMES = new Set(["edit_file", "write_file", "write_to_file", "replace_file_content", "multi_replace_file_content"]);
+const DIFF_PATH_KEYS = ["Path", "TargetFile", "AbsolutePath", "path", "file_path", "filePath"] as const;
+const DIFF_OLD_KEYS = ["Target", "TargetContent", "old_str", "oldText"] as const;
+const DIFF_NEW_KEYS = ["Replacement", "ReplacementContent", "Content", "CodeContent", "new_str", "newText"] as const;
+const DIFF_BATCH_KEYS = ["Edits", "ReplacementChunks"] as const;
+function exactString(obj: Json, keys: readonly string[]) {
+  for (const k of keys) if (typeof obj[k] === "string") return obj[k];
+}
+export const isDiffToolName = (name?: string) => DIFF_TOOL_NAMES.has(lc(cleanToolTitle(name) ?? ""));
+export function extractToolDiffs(name: string, rawInput: unknown): Diff[] | undefined {
+  const tool = lc(cleanToolTitle(name) ?? "");
+  if (!DIFF_TOOL_NAMES.has(tool)) return;
+  const obj = fields(rawInput);
+  if (!obj) return;
+  let path = "";
+  for (const k of DIFF_PATH_KEYS) {
+    const v = obj[k];
+    if (typeof v === "string" && v.trim()) { path = v.trim(); break; }
+  }
+  if (!path) return;
+  for (const bk of DIFF_BATCH_KEYS) {
+    if (obj[bk] === undefined) continue;
+    const batch = obj[bk];
+    if (!Array.isArray(batch)) return;
+    const diffs: Diff[] = [];
+    for (const item of batch) {
+      const entry = fields(item);
+      if (!entry) return;
+      const oldText = exactString(entry, DIFF_OLD_KEYS), newText = exactString(entry, DIFF_NEW_KEYS);
+      if (oldText === undefined || newText === undefined) return;
+      if (oldText === newText) continue;
+      diffs.push({ path, oldText, newText });
+    }
+    return diffs.length ? diffs : undefined;
+  }
+  const oldText = exactString(obj, DIFF_OLD_KEYS);
+  let newText = exactString(obj, DIFF_NEW_KEYS);
+  if (newText === undefined && (tool === "write_file" || tool === "write_to_file") && obj.EmptyFile === true) newText = "";
+  if (newText === undefined || oldText !== undefined && oldText === newText) return;
+  return [{ path, ...(oldText !== undefined && { oldText }), newText }];
 }
 
 export function swarmToolTitle(tool: SwarmTool, raw: unknown): { title: string; kind: "think" | "other" } {
@@ -1053,62 +1194,76 @@ export function extractToolPaths(value: unknown) {
   return [...new Set(fileKeys.map(k => input?.[k]).filter((p): p is string => typeof p === "string" && !!p.trim()))];
 }
 
-function programs(command: string) {
-  const body = shell.exec(command.trim())?.[2] ?? command, names = new Set<string>();
-  let words: string[] = [], word = "", quote = "", depth = 0, occupied = false;
-  const isAssign = (tok: string) => {
-    const pre = /^[A-Za-z_]\w*/.exec(tok)?.[0];
-    if (!pre) return false;
-    let tail = tok.slice(pre.length);
-    if (tail[0] === "[") {
-      let open = 1, i = 1;
-      while (open && i < tail.length) open += Number(tail[i] === "[") - Number(tail[i++] === "]");
-      if (open || i < 3) return false;
-      tail = tail.slice(i);
+const LEAD_IN_COMMANDS = new Set(["cd", "mkdir", "pwd", "echo", "printf", "date", "true", ":"]);
+const SHELL_NAMES = new Set(["sh", "bash", "zsh", "dash", "ash", "ksh"]);
+const STDBUF_VAL = new Set(["-i", "-o", "-e", "--input", "--output", "--error"]);
+const SETSID_FLAGS = new Set(["-c", "--ctty", "-f", "--fork", "-w", "--wait"]);
+const IONICE_VAL = new Set(["-c", "--class", "-n", "--classdata", "-p", "--pid", "-P", "--pgid", "-u", "--uid"]);
+const TIME_FLAGS = new Set(["-p", "-l", "-h", "-a", "-q", "-v", "--append", "--portability", "--quiet", "--verbose"]);
+const TIME_VAL = new Set(["-f", "--format", "-o", "--output"]);
+const TIMEOUT_FLAGS = new Set(["--preserve-status", "--foreground", "-v", "--verbose"]);
+const TIMEOUT_VAL = new Set(["-k", "--kill-after", "-s", "--signal"]);
+const ENV_FLAGS = new Set(["-i", "-", "-0", "--null", "-v", "--debug", "--ignore-environment", "--ignore-signal"]);
+const ENV_VAL = new Set(["-u", "--unset", "-C", "--chdir", "--block-signal", "--default-signal"]);
+const SUDO_FLAGS = new Set(["-A", "-b", "-E", "-H", "-K", "-k", "-n", "-P", "-S", "-v", "-l", "-i", "-s", "--non-interactive", "--preserve-env", "--set-home", "--reset-timestamp", "--stdin", "--background", "--login", "--shell"]);
+const SUDO_VAL = new Set(["-u", "--user", "-g", "--group", "-C", "--close-from", "-D", "--chdir", "-h", "--host", "-p", "--prompt", "-r", "--role", "-t", "--type", "-T", "--command-timeout", "-U", "--other-user"]);
+const ARCH_FLAGS = new Set(["-32", "-64", "-arm64", "-arm64e", "-x86_64", "-i386", "-ppc", "-ppc64", "-c", "-h"]);
+const ARCH_VAL = new Set(["-d", "-e"]);
+const SCRIPT_VAL = new Set(["-t", "-I", "-O", "-B", "-E", "--timing", "--log-in", "--log-out", "--log-io", "--log-timing"]);
+const PERL_ALARM_RE = /\balarm\b[\s\S]*\bexec\b[\s\S]*@ARGV/;
+
+const isShellAssign = (tok: string) => {
+  const pre = /^[A-Za-z_]\w*/.exec(tok)?.[0];
+  if (!pre) return false;
+  let tail = tok.slice(pre.length);
+  if (tail[0] === "[") {
+    let open = 1, i = 1;
+    while (open && i < tail.length) open += Number(tail[i] === "[") - Number(tail[i++] === "]");
+    if (open || i < 3) return false;
+    tail = tail.slice(i);
+  }
+  return /^\+?=/.test(tail);
+};
+function tokenizeShellSegments(body: string) {
+  const segs: { words: string[]; hasRedir: boolean }[] = [];
+  let words: string[] = [], word = "", quote = "", depth = 0, occupied = false, hasRedir = false, skipNext = false;
+  const endWord = () => {
+    if (occupied) {
+      if (skipNext) skipNext = false;
+      else words.push(word);
     }
-    return /^\+?=/.test(tail);
+    word = ""; occupied = false;
   };
-  const unwrapNice = (list: readonly string[], start: number) => {
-    let i = start + 1;
-    for (;;) {
-      const opt = list[i];
-      if (opt === "--") return list[i + 1] ? i + 1 : start;
-      if (!opt?.startsWith("-")) return opt ? i : start;
-      if (opt === "-n" || opt === "--adjustment") {
-        if (!/^[+-]?\d+$/.test(list[i + 1] ?? "")) return start;
-        i += 2;
-      } else if (/^(?:(?:-n|--adjustment=)[+-]?|--?)\d+$/.test(opt)) i++;
-      else return start;
-    }
-  };
-  const unwrapTime = (list: readonly string[], start: number) => {
-    let i = start + 1;
-    if (list[i] === "-p") i++;
-    if (list[i] === "--") return list[i + 1] ? i + 1 : start;
-    while (i < list.length && isAssign(list[i]!)) i++;
-    const next = list[i];
-    return next && !next.startsWith("-") ? i : start;
-  };
-  const endWord = () => { if (occupied) words.push(word); word = ""; occupied = false; };
   const endCmd = () => {
     endWord();
-    let idx = words.findIndex(v => v && !isAssign(v));
-    while (idx >= 0) {
-      const base = words[idx]!.split("/").at(-1);
-      const next = base === "nice" ? unwrapNice(words, idx) : base === "time" ? unwrapTime(words, idx) : idx;
-      if (next <= idx) break;
-      idx = next;
-    }
-    const n = idx >= 0 ? words[idx]?.split("/").at(-1) : undefined;
-    if (n && /^[\w.+-]+$/.test(n)) names.add(n);
-    words = [];
+    if (words.length) segs.push({ words, hasRedir });
+    words = []; hasRedir = false; skipNext = false;
   };
   for (let i = 0; i < body.length; i++) {
     const c = body.charAt(i);
     if (c === "\\" && quote !== "'") { occupied = true; word += body.charAt(++i); }
     else if (quote) { if (c === quote) quote = ""; else word += c; }
     else if (c === "'" || c === '"') { quote = c; occupied = true; }
-    else if (!depth && /[|;&\n]/.test(c)) endCmd();
+    else if (!depth && c === "&" && body.charAt(i + 1) === ">") {
+      endWord(); hasRedir = true; i++;
+      if (body.charAt(i + 1) === ">") i++;
+      skipNext = true;
+    } else if (!depth && (c === ">" || c === "<")) {
+      if (occupied && /^\d+$/.test(word)) { word = ""; occupied = false; }
+      else endWord();
+      hasRedir = true;
+      const next = body.charAt(i + 1);
+      if (next === "&") {
+        i++;
+        while (i + 1 < body.length && /[\d-]/.test(body.charAt(i + 1))) i++;
+      } else {
+        if (next === c || c === ">" && next === "|" || c === "<" && next === ">") {
+          i++;
+          if (c === "<" && next === "<" && body.charAt(i + 1) === "<") i++;
+        }
+        skipNext = true;
+      }
+    } else if (!depth && /[|;&\n()]/.test(c)) endCmd();
     else if (!depth && /\s/.test(c)) endWord();
     else {
       if (c === "[" && (depth || /^[A-Za-z_]\w*$/.test(word))) depth++;
@@ -1117,7 +1272,300 @@ function programs(command: string) {
     }
   }
   endCmd();
-  const list = [...names];
+  return segs;
+}
+function unwrapNice(list: readonly string[], start: number) {
+  let i = start + 1;
+  for (;;) {
+    const opt = list[i];
+    if (opt === "--") return list[i + 1] ? i + 1 : start;
+    if (!opt?.startsWith("-")) return opt ? i : start;
+    if (opt === "-n" || opt === "--adjustment") {
+      if (!/^[+-]?\d+$/.test(list[i + 1] ?? "")) return start;
+      i += 2;
+    } else if (/^(?:(?:-n|--adjustment=)[+-]?|--?)\d+$/.test(opt)) i++;
+    else return start;
+  }
+}
+function unwrapStdbuf(list: readonly string[], start: number) {
+  let i = start + 1;
+  while (i < list.length) {
+    const opt = list[i]!;
+    if (opt === "--") return list[i + 1] ? i + 1 : start;
+    if (!opt.startsWith("-")) return i;
+    if (STDBUF_VAL.has(opt)) { if (++i >= list.length) return start; i++; }
+    else if (/^(?:-[ioe].+|--(?:input|output|error)=.+)$/.test(opt)) i++;
+    else return start;
+  }
+  return start;
+}
+function unwrapSetsid(list: readonly string[], start: number) {
+  let i = start + 1;
+  while (i < list.length) {
+    const opt = list[i]!;
+    if (opt === "--") return list[i + 1] ? i + 1 : start;
+    if (!opt.startsWith("-")) return i;
+    if (SETSID_FLAGS.has(opt) || /^-[cfw]+$/.test(opt)) i++;
+    else return start;
+  }
+  return start;
+}
+function unwrapCaffeinate(list: readonly string[], start: number) {
+  let i = start + 1;
+  while (i < list.length) {
+    const opt = list[i]!;
+    if (opt === "--") return list[i + 1] ? i + 1 : start;
+    if (!opt.startsWith("-")) return i;
+    if (opt === "-t" || opt === "-w") { if (++i >= list.length) return start; i++; }
+    else if (/^-[dimsu]+$/.test(opt)) i++;
+    else return start;
+  }
+  return start;
+}
+function unwrapIonice(list: readonly string[], start: number) {
+  let i = start + 1;
+  while (i < list.length) {
+    const opt = list[i]!;
+    if (opt === "--") return list[i + 1] ? i + 1 : start;
+    if (!opt.startsWith("-")) return i;
+    if (opt === "-t" || opt === "--ignore") i++;
+    else if (IONICE_VAL.has(opt)) { if (++i >= list.length) return start; i++; }
+    else if (/^(?:-[cnpPu].+|--(?:class|classdata|pid|pgid|uid)=.+)$/.test(opt)) i++;
+    else return start;
+  }
+  return start;
+}
+function unwrapTime(list: readonly string[], start: number) {
+  let i = start + 1;
+  while (i < list.length) {
+    const opt = list[i]!;
+    if (opt === "--") { i++; break; }
+    if (!opt.startsWith("-")) break;
+    if (TIME_FLAGS.has(opt) || /^-[plhaqv]+$/.test(opt)) i++;
+    else if (TIME_VAL.has(opt)) { if (++i >= list.length) return start; i++; }
+    else if (/^(?:-[fo].+|--(?:format|output)=.+)$/.test(opt)) i++;
+    else return start;
+  }
+  while (i < list.length && isShellAssign(list[i]!)) i++;
+  const next = list[i];
+  return next && !next.startsWith("-") ? i : start;
+}
+function unwrapTimeout(list: readonly string[], start: number) {
+  let i = start + 1;
+  while (i < list.length) {
+    const opt = list[i]!;
+    if (opt === "--") { i++; break; }
+    if (!opt.startsWith("-")) break;
+    if (TIMEOUT_FLAGS.has(opt)) i++;
+    else if (TIMEOUT_VAL.has(opt)) { if (++i >= list.length) return start; i++; }
+    else if (/^(?:-[ks].+|--(?:kill-after|signal)=.+)$/.test(opt)) i++;
+    else return start;
+  }
+  if (i + 1 >= list.length) return start;
+  return i + 1;
+}
+function unwrapEnv(list: readonly string[], start: number): { next: number; split?: string } {
+  let i = start + 1;
+  while (i < list.length) {
+    const opt = list[i]!;
+    if (opt === "--") { i++; break; }
+    if (opt === "-S" || opt === "--split-string") return i + 1 < list.length ? { next: i + 2, split: list[i + 1] } : { next: start };
+    if (opt.startsWith("-S") && opt.length > 2) return { next: i + 1, split: opt.slice(2) };
+    if (opt.startsWith("--split-string=")) return { next: i + 1, split: opt.slice(15) };
+    if (isShellAssign(opt)) { i++; continue; }
+    if (!opt.startsWith("-")) return { next: i };
+    if (ENV_FLAGS.has(opt) || /^-[i0v]+$/.test(opt)) i++;
+    else if (ENV_VAL.has(opt)) { if (++i >= list.length) return { next: start }; i++; }
+    else if (/^(?:-[uC].+|--(?:unset|chdir|ignore-signal|block-signal|default-signal)=.+)$/.test(opt)) i++;
+    else return { next: start };
+  }
+  while (i < list.length && isShellAssign(list[i]!)) i++;
+  return { next: i < list.length ? i : start };
+}
+function unwrapSudo(list: readonly string[], start: number) {
+  let i = start + 1;
+  while (i < list.length) {
+    const opt = list[i]!;
+    if (opt === "--") { i++; break; }
+    if (isShellAssign(opt)) { i++; continue; }
+    if (!opt.startsWith("-")) return i;
+    if (SUDO_FLAGS.has(opt) || /^-[AbEHKknPSvlis]+$/.test(opt)) i++;
+    else if (SUDO_VAL.has(opt)) { if (++i >= list.length) return start; i++; }
+    else if (/^(?:-[ugCDhprtTU].+|--(?:user|group|close-from|chdir|host|prompt|role|type|command-timeout|other-user|preserve-env)=.+)$/.test(opt)) i++;
+    else return start;
+  }
+  while (i < list.length && isShellAssign(list[i]!)) i++;
+  return i < list.length ? i : start;
+}
+function unwrapArch(list: readonly string[], start: number) {
+  let i = start + 1;
+  while (i < list.length) {
+    const opt = list[i]!;
+    if (opt === "--") return list[i + 1] ? i + 1 : start;
+    if (!opt.startsWith("-")) return i;
+    if (ARCH_FLAGS.has(opt)) i++;
+    else if (ARCH_VAL.has(opt)) { if (++i >= list.length) return start; i++; }
+    else return start;
+  }
+  return start;
+}
+function unwrapExec(list: readonly string[], start: number) {
+  let i = start + 1;
+  while (i < list.length) {
+    const opt = list[i]!;
+    if (opt === "--") return list[i + 1] ? i + 1 : start;
+    if (!opt.startsWith("-")) return i;
+    if (opt === "-c" || opt === "-l" || /^-[cl]+$/.test(opt)) i++;
+    else if (opt === "-a") { if (++i >= list.length) return start; i++; }
+    else return start;
+  }
+  return start;
+}
+function unwrapCommand(list: readonly string[], start: number) {
+  let i = start + 1;
+  while (i < list.length) {
+    const opt = list[i]!;
+    if (opt === "--") return list[i + 1] ? i + 1 : start;
+    if (!opt.startsWith("-")) return i;
+    if (/^-[p]*[vV]/.test(opt)) return start;
+    if (opt === "-p") i++;
+    else return start;
+  }
+  return start;
+}
+function unwrapBundle(list: readonly string[], start: number) {
+  let i = start + 1;
+  while (i < list.length && list[i]!.startsWith("-")) i++;
+  if (list[i] !== "exec") return start;
+  i++;
+  if (list[i] === "--") i++;
+  return i < list.length ? i : start;
+}
+function unwrapScript(list: readonly string[], start: number): { next: number; inline?: string } {
+  let i = start + 1;
+  while (i < list.length) {
+    const opt = list[i]!;
+    if (opt === "--") { i++; break; }
+    if (!opt.startsWith("-")) break;
+    if (opt === "-c" || opt === "--command") return i + 1 < list.length ? { next: start, inline: list[i + 1] } : { next: start };
+    if (opt.startsWith("--command=")) return { next: start, inline: opt.slice(10) };
+    if (SCRIPT_VAL.has(opt)) { if (++i >= list.length) return { next: start }; i++; }
+    else if (opt.startsWith("--") || /^-[a-zA-Z]+$/.test(opt)) i++;
+    else return { next: start };
+  }
+  return i + 1 < list.length ? { next: i + 1 } : { next: start };
+}
+function unwrapPerlAlarm(list: readonly string[], start: number) {
+  let i = start + 1, code = "";
+  while (i < list.length) {
+    const opt = list[i]!;
+    if (opt === "--") { i++; break; }
+    if (!opt.startsWith("-")) break;
+    if (opt === "-e" || opt === "-E") {
+      if (++i >= list.length) return start;
+      code += list[i++] + "\n";
+    } else if (/^-[eE].+/.test(opt)) {
+      code += opt.slice(2) + "\n";
+      i++;
+    } else if (/^-[MmwIT]/.test(opt)) i++;
+    else return start;
+  }
+  if (!PERL_ALARM_RE.test(code) || i >= list.length) return start;
+  if (/\bshift\b/.test(code) && /^\d+(?:\.\d+)?$/.test(list[i] ?? "")) i++;
+  return i < list.length ? i : start;
+}
+function unwrapShellInvocation(list: readonly string[], start: number, base: string) {
+  let i = start + 1;
+  while (i < list.length) {
+    const opt = list[i]!;
+    if (!opt.startsWith("-") || opt === "--") return;
+    if (base === "fish" ? opt === "-c" || opt === "--command" : /^-[A-Za-z]*c$/.test(opt)) {
+      return list[i + 1];
+    }
+    if (base === "fish" && opt.startsWith("--command=")) return opt.slice(10);
+    i++;
+  }
+}
+function collectPrograms(command: string, depth: number, substantive: Set<string>, leadIns: Set<string>) {
+  if (depth > 8) return;
+  const body = shell.exec(command.trim())?.[2] ?? command;
+  for (const seg of tokenizeShellSegments(body)) {
+    let words = seg.words;
+    let idx = words.findIndex(v => v && !isShellAssign(v));
+    let delegated = false;
+    while (idx >= 0 && idx < words.length) {
+      const base = words[idx]!.split("/").at(-1) ?? "";
+      if (base === "env") {
+        const res = unwrapEnv(words, idx);
+        if (res.split !== undefined) {
+          const splitSegs = tokenizeShellSegments(res.split);
+          if (splitSegs.length === 1) {
+            words = [...splitSegs[0]!.words, ...words.slice(res.next)];
+            idx = words.findIndex(v => v && !isShellAssign(v));
+            continue;
+          }
+          collectPrograms(res.split, depth + 1, substantive, leadIns);
+          delegated = true;
+          break;
+        }
+        if (res.next <= idx) break;
+        idx = res.next;
+        continue;
+      }
+      if (base === "script") {
+        const res = unwrapScript(words, idx);
+        if (res.inline !== undefined) {
+          collectPrograms(res.inline, depth + 1, substantive, leadIns);
+          delegated = true;
+          break;
+        }
+        if (res.next <= idx) break;
+        idx = res.next;
+        continue;
+      }
+      if (SHELL_NAMES.has(base) || base === "fish") {
+        const nested = unwrapShellInvocation(words, idx, base);
+        if (nested !== undefined) {
+          collectPrograms(nested, depth + 1, substantive, leadIns);
+          delegated = true;
+          break;
+        }
+        break;
+      }
+      let next = idx;
+      if (base === "nice") next = unwrapNice(words, idx);
+      else if (base === "stdbuf") next = unwrapStdbuf(words, idx);
+      else if (base === "setsid") next = unwrapSetsid(words, idx);
+      else if (base === "caffeinate") next = unwrapCaffeinate(words, idx);
+      else if (base === "ionice") next = unwrapIonice(words, idx);
+      else if (base === "time" || base === "gtime") next = unwrapTime(words, idx);
+      else if (base === "timeout" || base === "gtimeout") next = unwrapTimeout(words, idx);
+      else if (base === "sudo") next = unwrapSudo(words, idx);
+      else if (base === "nohup" || base === "builtin") {
+        let j = idx + 1;
+        if (words[j] === "--") j++;
+        next = j < words.length ? j : idx;
+      } else if (base === "arch") next = unwrapArch(words, idx);
+      else if (base === "exec") next = unwrapExec(words, idx);
+      else if (base === "command") next = unwrapCommand(words, idx);
+      else if (base === "bundle") next = unwrapBundle(words, idx);
+      else if (base === "perl") next = unwrapPerlAlarm(words, idx);
+      if (next <= idx) break;
+      while (next < words.length && isShellAssign(words[next]!)) next++;
+      if (next >= words.length) break;
+      idx = next;
+    }
+    if (delegated) continue;
+    const n = idx >= 0 ? words[idx]?.split("/").at(-1) : undefined;
+    if (!n || !/^[\w.+:-]+$/.test(n)) continue;
+    if (!seg.hasRedir && LEAD_IN_COMMANDS.has(n)) leadIns.add(n);
+    else substantive.add(n);
+  }
+}
+function programs(command: string) {
+  const substantive = new Set<string>(), leadIns = new Set<string>();
+  collectPrograms(command, 0, substantive, leadIns);
+  const list = substantive.size ? [...substantive] : [...leadIns];
   return list.length > 3 ? `${list.slice(0, 3).join(", ")} and ${list.length - 3} more` : list.join(", ") || undefined;
 }
 const brief = (text?: string) => text && cap(text, 80);
@@ -1174,7 +1622,9 @@ export function stepFromUpdate(data: Json, tools: Map<string, ToolSnapshot>): Li
   } else if (type === "plan" || type === "plan_update") return STEP_TODO;
   else if (type === "compaction_summary_chunk" || type === "compaction_update" && !finished.has(data.status)) return STEP_COMPACTING;
   else if (type === "tool_call" || type === "tool_call_update") {
-    const id = typeof data.toolCallId === "string" ? data.toolCallId : "", snap = tools.get(id) ?? {};
+    const id = typeof data.toolCallId === "string" ? data.toolCallId : "";
+    const prev = tools.get(id);
+    const snap = type === "tool_call" && prev && finished.has(prev.status ?? "") ? {} : prev ?? {};
     for (const k of ["name", "title", "kind"] as const) if (typeof data[k] === "string" && data[k].trim()) snap[k] = data[k];
     if (Array.isArray(data.locations) && data.locations.length) {
       snap.hasLocations = true;

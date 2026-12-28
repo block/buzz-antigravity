@@ -1,6 +1,6 @@
 import type { Json } from "./host";
 import { stripAnsi } from "./provider-error";
-import { TOOL_CALL, fields, isProxiedMcpTool, namedBuzzCall, proxiedBuzzCall } from "./tools";
+import { TOOL_CALL, fields, isProxiedMcpTool, namedBuzzCall, proxiedBuzzCall, unwrapQuotedKeys } from "./tools";
 
 export const ANTIGRAVITY_HOOK_EVENTS = [
   "PreToolUse",
@@ -77,8 +77,8 @@ function stripToolSummary(args: Json) {
 }
 
 export type HookRewriteMode =
-  | { readonly kind: "direct" }
-  | { readonly kind: "tool_call" }
+  | { readonly kind: "direct"; readonly locked?: true }
+  | { readonly kind: "tool_call"; readonly locked?: true }
   | { readonly kind: "proxied" }
   | { readonly kind: "proxied_tool_call"; readonly outer: Json };
 
@@ -102,7 +102,7 @@ export function normalizeHookTool(rawName: unknown, rawArgs: unknown) {
     const proxied = proxiedBuzzCall(args);
     if (proxied) {
       const innerTool = str(args.ToolName).trim();
-      const rawInner = fields(args.Arguments) ?? {};
+      const rawInner = fields(unwrapQuotedKeys(args.Arguments)) ?? {};
       const wrapped = innerTool === TOOL_CALL && proxied.tool !== TOOL_CALL;
       const rewrite: HookRewriteMode = wrapped ? { kind: "proxied_tool_call", outer: rawInner } : { kind: "proxied" };
       return { toolName: `mcp__buzz__${proxied.tool}`, toolInput: stripToolSummary(fields(proxied.input) ?? {}), rewrite };
@@ -117,7 +117,11 @@ export function normalizeHookTool(rawName: unknown, rawArgs: unknown) {
   const buzz = namedBuzzCall(name, args);
   if (buzz) {
     const wrapped = TOOL_CALL_SUFFIX_RE.test(name) && buzz.tool !== TOOL_CALL;
-    const rewrite: HookRewriteMode = wrapped ? { kind: "tool_call" } : { kind: "direct" };
+    const canonicalTop = fields(unwrapQuotedKeys(args));
+    const locked = !!canonicalTop && Object.keys(args).some(k => !Object.hasOwn(canonicalTop, k));
+    const rewrite: HookRewriteMode = wrapped
+      ? { kind: "tool_call", ...(locked && { locked: true }) }
+      : { kind: "direct", ...(locked && { locked: true }) };
     return { toolName: `mcp__buzz__${buzz.tool}`, toolInput: stripToolSummary(fields(buzz.input) ?? {}), rewrite };
   }
   return { toolName: name, toolInput: args, rewrite: { kind: "direct" as const } };
@@ -157,9 +161,10 @@ export type HookEffect = Readonly<{
 }>;
 
 function mapOverwrite(updated: Json, rewrite: HookRewriteMode, originalInput: Json) {
-  if (rewrite.kind === "tool_call") return { ok: true as const, overwrite: { arguments: updated } };
+  if (rewrite.kind === "tool_call") return rewrite.locked ? { ok: false as const } : { ok: true as const, overwrite: { arguments: updated } };
   if (rewrite.kind === "proxied") return { ok: true as const, overwrite: { Arguments: updated } };
   if (rewrite.kind === "proxied_tool_call") return { ok: true as const, overwrite: { Arguments: { ...rewrite.outer, arguments: updated } } };
+  if (rewrite.locked) return { ok: false as const };
   for (const key of Object.keys(originalInput)) {
     if (!Object.hasOwn(updated, key) || updated[key] === undefined) return { ok: false as const };
   }
@@ -228,7 +233,16 @@ export function translatePostToolUseOutput(output: unknown) {
   return { ...(context !== undefined && { context }), ...(terminateReason !== undefined && { terminateReason }) };
 }
 
-export function translateStopOutput(output: unknown) {
+const COMPACT_COMMAND_RE = /^\s*\/compact(?:\s|$)/i;
+
+function isNonContinuableStopInput(input?: Json) {
+  if (!input) return false;
+  if (input.terminationReason === "TERMINAL_CUSTOM_HOOK") return true;
+  return typeof input.lastUserInput === "string" && COMPACT_COMMAND_RE.test(input.lastUserInput);
+}
+
+export function translateStopOutput(output: unknown, input?: Json) {
+  if (isNonContinuableStopInput(input)) return HOOK_EMPTY;
   const out = fields(output);
   if (!out || out.continue === false) return HOOK_EMPTY;
   if (out.decision === "block") {

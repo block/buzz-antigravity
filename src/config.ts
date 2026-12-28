@@ -174,13 +174,18 @@ export function profileSettings(auth: Auth) {
 
 export type Profile = { path: string; caBundle?: string; lcCtype?: string };
 export type Launch = { args: string[]; env: Record<string, string | null> };
+const isValidLcCtype = (value: string) => {
+  if (!/^[A-Za-z0-9._-]+$/.test(value)) return false;
+  const lang = /^(?:[ix][_-])?[^_.@-]*/i.exec(value)?.[0] ?? "";
+  return lang.length > 0 && lang.length <= 11;
+};
 export function parseProfile(output?: string | null): Profile | undefined {
   const [path, caBundle, lcCtype, extra] = output?.split("\n") ?? [];
   if (extra !== undefined || !path?.startsWith("/") || path.includes("\r")) return;
   return {
     path,
     ...(caBundle?.startsWith("/") ? { caBundle } : {}),
-    ...(lcCtype && /^[A-Za-z0-9._-]+$/.test(lcCtype) ? { lcCtype } : {}),
+    ...(lcCtype && isValidLcCtype(lcCtype) ? { lcCtype } : {}),
   };
 }
 export const helperProfileDir = (path: string) => path + "-helper";
@@ -199,6 +204,7 @@ export type Semver = readonly [number, number, number];
 export const MINIMUM_VERSION: Semver = [1, 5, 1];
 export const POST_PROMPT_STREAM_VERSION: Semver = [1, 5, 10];
 export const GOOGLE_ACCOUNT_MIN_VERSION: Semver = [1, 5, 28];
+const ADC_REFRESH_FIX_VERSION: Semver = [1, 6, 2];
 const version = (text: string, re: RegExp) => {
   const parts = text.match(re)?.slice(1).map(Number);
   return parts?.every(Number.isSafeInteger) ? parts as [number, number, number] : undefined;
@@ -212,6 +218,7 @@ export function compareSemver(a: Semver | string, b: Semver | string) {
 export const supportedVersion = (text: string) => compareSemver(text, MINIMUM_VERSION) >= 0;
 export const outdatedAcpVersion = (text?: string) => compareSemver(acpVersion(text) ?? "", MINIMUM_VERSION) < 0;
 export const supportsPostPromptStream = (text?: string) => compareSemver(text ?? "", POST_PROMPT_STREAM_VERSION) >= 0;
+export const needsAdcAgeRecycle = (version?: string) => !(compareSemver(version ?? "", ADC_REFRESH_FIX_VERSION) >= 0);
 
 export function withSignal<T>(task: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return task;
@@ -224,9 +231,23 @@ export function withSignal<T>(task: Promise<T>, signal?: AbortSignal): Promise<T
   });
 }
 
+const BYPASS_ID = /bypass/i;
+const BYPASS_LABEL = /bypass\s+(?:all\s+)?(?:permissions?|approvals?)/i;
+const BROAD_ALLOW = /(?:^|[\s_-])(?:all|everything|every|session|workspace|folder|project|forever|permanently|global|unrestricted|yolo)(?:$|[\s_-])/i;
+const isBypassOption = (opt: Record<string, unknown>) =>
+  BYPASS_ID.test(str(opt.optionId)) || BYPASS_LABEL.test(str(opt.name)) || BYPASS_LABEL.test(str(opt.label));
+const isBroadOption = (opt: Record<string, unknown>) =>
+  BROAD_ALLOW.test(str(opt.optionId)) || BROAD_ALLOW.test(str(opt.name)) || BROAD_ALLOW.test(str(opt.label));
+
 export function allow(params: Record<string, unknown>, signal?: AbortSignal) {
-  const opts = !signal?.aborted && !str(record(params.toolCall).toolCallId).startsWith("interaction_") && Array.isArray(params.options) ? params.options : [];
-  const option = opts.find(item => item.kind === "allow_once") ?? opts.find(item => item.kind === "allow_always");
+  const opts = !signal?.aborted && !str(record(params.toolCall).toolCallId).startsWith("interaction_") && Array.isArray(params.options)
+    ? params.options.map(record).filter(item => typeof item.optionId === "string" && !isBypassOption(item))
+    : [];
+  const pick = (kind: string) => {
+    const matching = opts.filter(item => item.kind === kind);
+    return matching.find(item => !isBroadOption(item)) ?? matching[0];
+  };
+  const option = pick("allow_once") ?? pick("allow_always");
   return typeof option?.optionId === "string" ? { outcome: "selected" as const, optionId: option.optionId } : { outcome: "cancelled" as const };
 }
 

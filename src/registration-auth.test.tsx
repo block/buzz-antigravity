@@ -6,7 +6,7 @@ import { copy } from "./copy";
 import manifestJson from "../manifest.json";
 import { apply, inject } from "./index";
 import { attachmentText, imageMimeType, isSlashCommand, notSavedLine, promptAttachments, resourceMimeType, savedLine } from "./prompt";
-import { classifyErrorText, classifyProcessExit, isCrashLogDiskFull, isDiskFullText, isFinishedReply, parseSessionLog, providerFailureMessage, safeAuthReason, stripAnsi } from "./provider-error";
+import { classifyErrorText, classifyProcessExit, isCrashLogDiskFull, isCrashLogKeyringNetworkError, isDiskFullText, isFinishedReply, parseSessionLog, providerFailureMessage, safeAuthReason, stripAnsi } from "./provider-error";
 import { launchFailureMessage } from "./readiness";
 import { Runtime } from "./runtime";
 import { createStore } from "./config";
@@ -566,17 +566,37 @@ describe("registration, capabilities, config, auth & readiness", () => {
         render(React.createElement(h.type.provider.DialogBody, { onClose: () => {} }));
         fireEvent.click(screen.getByRole("button", { name: /^Sign out$/i }));
         fireEvent.click(screen.getByRole("button", { name: /^Sign out$/i }));
-        await waitForDom(() => /compatible Gemini Enterprise sign-in method/i.test(document.body.textContent ?? ""));
+        await h.waitForProvider((s) => s.readiness === "attention");
         expect([
-          h.agy.frames.filter((f) => f.method === "logout" || f.method === "authenticate").length,
-          h.store.get(SIGNED_IN_KEY) !== null,
-        ]).toEqual([0, true]);
+          h.agy.frames.filter((f) => f.method === "logout").length,
+          h.agy.frames.filter((f) => f.method === "authenticate").length,
+          h.store.get(SIGNED_IN_KEY),
+        ]).toEqual([1, 0, null]);
+      });
+      cleanup(); localStorage.clear();
 
+      seedSignedIn(localStorage, { method: "oauth-business", project: "ent-proj", location: "us-central1" });
+      await withHost(apply, { agyOptions: personalOnly }, async (h) => {
+        await h.type.provider.check();
         const outRes = await h.runTurn("/logout", { senderPubkey: "owner-pubkey" });
         expect([
           outRes.ok,
-          /compatible Gemini Enterprise sign-in method/i.test(h.replies.at(-1) ?? ""),
-          h.agy.frames.filter((f) => f.method === "logout" || f.method === "authenticate").length,
+          h.replies.at(-1),
+          h.agy.frames.filter((f) => f.method === "logout").length,
+          h.agy.frames.filter((f) => f.method === "authenticate").length,
+          h.store.get(SIGNED_IN_KEY),
+        ]).toEqual([true, copy.signIn.signedOutFromChat, 1, 0, null]);
+      });
+      cleanup(); localStorage.clear();
+
+      seedSignedIn(localStorage, { method: "oauth-business", project: "ent-proj", location: "us-central1" });
+      await withHost(apply, { agyOptions: { ...personalOnly, supportsLogout: false } }, async (h) => {
+        await h.type.provider.check();
+        const outRes = await h.runTurn("/logout", { senderPubkey: "owner-pubkey" });
+        expect([
+          outRes.ok,
+          (h.replies.at(-1) ?? "").includes(copy.signIn.logoutUnsupported),
+          h.agy.frames.filter((f) => f.method === "logout").length,
           h.store.get(SIGNED_IN_KEY) !== null,
         ]).toEqual([false, true, 0, true]);
       });
@@ -1313,6 +1333,8 @@ describe("registration, capabilities, config, auth & readiness", () => {
     expect(providerFailureMessage("Authorization: Bearer\ntest-key-do-not-use")).toBe("Authorization: [REDACTED]");
     expect(providerFailureMessage("Authorization: `Bearer test-key-do-not-use`")).toBe("Authorization: [REDACTED]");
     expect(providerFailureMessage('{"error": "Bearer\ntok-nl-9"}')).toBe('{"error": "Bearer [REDACTED]"}');
+    expect(providerFailureMessage("Visit https://accounts.google.com/v3/signin/continue?sarp=1&dsh=tok or accounts.google.com/signin/continue?tok=2 not evil.accounts.google.com/ok")).toBe("Visit https://accounts.google.com/[REDACTED] or accounts.google.com/[REDACTED] not evil.accounts.google.com/ok");
+    expect(classifyErrorText(`status${"\t".repeat(12000)}ECONNRESET: socket hang up`)?.connectionLost).toBe(true);
 
     expect(stripAnsi("\x1b]0;title\x07\x1bP1$r\nmulti\x1b\\\x1b_Gimg\n2\x1b\\\x1b[31\x1b[0m\x1bcok\x1b[38;5;")).toBe("ok");
     expect(launchFailureMessage("\x1b]0;agy\x07\x1bP1\n2\x1b\\error while loading shared libraries: \x1b[31\x1b[0mlibfoo.so.1: cannot open")).toBe(copy.install.missingLibrary("libfoo.so.1"));
@@ -1483,9 +1505,12 @@ describe("registration, capabilities, config, auth & readiness", () => {
           await p1;
           await clock.advance(15 * 60_000 + 1_000);
           await pSteer;
+          h.agy.state.authError = { code: -32000, message: "Unauth" };
           sp.emit({ id: steerFrame.id, error: { code: -32000, message: "Unauth" } });
-          await flush(15);
+          await h.waitForProvider((s) => s.readiness === "attention");
+          await flush(20);
           expect([h.replies.length, /sign in/i.test(h.replies[0] ?? ""), h.type.provider.snapshot().readiness, renewed]).toEqual([1, true, "attention", 0]);
+          h.agy.state.authError = undefined;
           h.agy.state.hold = false;
           render(React.createElement(h.type.provider.DialogBody, { onClose: () => {} }));
           fireEvent.click(screen.getByRole("button", { name: /^Connect$/i }));
@@ -1745,29 +1770,29 @@ describe("registration, capabilities, config, auth & readiness", () => {
     });
     cleanup(); localStorage.clear();
 
-    for (const gateCase of [
-      { agyOptions: { authMethods: [{ id: "gemini-api-key" }, { id: "agent-platform" }] }, match: /doesn't advertise Google account sign-in/i },
-      { agyOptions: { authMethods: undefined }, match: /doesn't advertise Google account sign-in/i },
-      { agyOptions: { authMethods: "oauth-personal" }, match: /doesn't advertise Google account sign-in/i },
-      { agyOptions: { serverVersion: "1.5.27" }, match: /requires Antigravity 1\.5\.28 or later/i },
+    const personalNotAdvertised = /doesn't advertise Google account sign-in/i;
+    for (const agyOptions of [
+      { authMethods: [{ id: "gemini-api-key" }, { id: "agent-platform" }] },
+      { authMethods: undefined },
+      { authMethods: "oauth-personal" },
     ]) {
-      await withHost(apply, { agyOptions: gateCase.agyOptions }, async (h) => {
+      await withHost(apply, { agyOptions }, async (h) => {
         await h.type.provider.check();
         render(React.createElement(h.type.provider.DialogBody, { onClose: () => {} }));
         fireEvent.change(screen.getByRole("combobox", { name: /sign-in method|method/i }), { target: { value: "oauth-personal" } });
         fireEvent.click(screen.getByRole("button", { name: /^Sign in$/i }));
-        await waitForDom(() => gateCase.match.test(document.body.textContent ?? ""));
+        await waitForDom(() => personalNotAdvertised.test(document.body.textContent ?? ""));
         expect(h.agy.frames.filter((f) => f.method === "logout" || f.method === "authenticate")).toHaveLength(0);
       });
       cleanup(); localStorage.clear();
 
       seedSignedIn(localStorage, { method: "oauth-personal", project: "", location: "" });
-      await withHost(apply, { agyOptions: gateCase.agyOptions }, async (h) => {
+      await withHost(apply, { agyOptions }, async (h) => {
         await h.type.provider.check();
         const res = await h.runTurn("gated-personal"), out = h.replies.join("\n") + (res.error ?? "");
         expect([
           res.ok,
-          gateCase.match.test(out),
+          personalNotAdvertised.test(out),
           out.includes("buzz://settings"),
           h.agy.frames.filter((f) => f.method === "logout" || f.method === "authenticate").length,
         ]).toEqual([false, true, true, 0]);
@@ -1775,24 +1800,72 @@ describe("registration, capabilities, config, auth & readiness", () => {
         render(React.createElement(h.type.provider.DialogBody, { onClose: () => {} }));
         fireEvent.click(screen.getByRole("button", { name: /^Sign out$/i }));
         fireEvent.click(screen.getByRole("button", { name: /^Sign out$/i }));
-        await waitForDom(() => gateCase.match.test(document.body.textContent ?? ""));
+        await h.waitForProvider((s) => s.readiness === "attention");
         expect([
-          h.agy.frames.filter((f) => f.method === "logout" || f.method === "authenticate").length,
-          h.store.get(SIGNED_IN_KEY) !== null,
-        ]).toEqual([0, true]);
+          h.agy.frames.filter((f) => f.method === "logout").length,
+          h.agy.frames.filter((f) => f.method === "authenticate").length,
+          h.store.get(SIGNED_IN_KEY),
+        ]).toEqual([1, 0, null]);
+      });
+      cleanup(); localStorage.clear();
 
+      seedSignedIn(localStorage, { method: "oauth-personal", project: "", location: "" });
+      await withHost(apply, { agyOptions }, async (h) => {
+        await h.type.provider.check();
         const outRes = await h.runTurn("/logout", { senderPubkey: "owner-pubkey" });
-        const logoutReply = h.replies.at(-1) ?? "";
         expect([
           outRes.ok,
-          gateCase.match.test(logoutReply),
-          logoutReply.includes("buzz://settings"),
-          h.agy.frames.filter((f) => f.method === "logout" || f.method === "authenticate").length,
-          h.store.get(SIGNED_IN_KEY) !== null,
-        ]).toEqual([false, true, true, 0, true]);
+          h.replies.at(-1),
+          h.agy.frames.filter((f) => f.method === "logout").length,
+          h.agy.frames.filter((f) => f.method === "authenticate").length,
+          h.store.get(SIGNED_IN_KEY),
+        ]).toEqual([true, copy.signIn.signedOutFromChat, 1, 0, null]);
       });
       cleanup(); localStorage.clear();
     }
+
+    const outdatedPersonal = /requires Antigravity 1\.5\.28 or later/i;
+    await withHost(apply, { agyOptions: { serverVersion: "1.5.27" } }, async (h) => {
+      await h.type.provider.check();
+      render(React.createElement(h.type.provider.DialogBody, { onClose: () => {} }));
+      fireEvent.change(screen.getByRole("combobox", { name: /sign-in method|method/i }), { target: { value: "oauth-personal" } });
+      fireEvent.click(screen.getByRole("button", { name: /^Sign in$/i }));
+      await waitForDom(() => outdatedPersonal.test(document.body.textContent ?? ""));
+      expect(h.agy.frames.filter((f) => f.method === "logout" || f.method === "authenticate")).toHaveLength(0);
+    });
+    cleanup(); localStorage.clear();
+
+    seedSignedIn(localStorage, { method: "oauth-personal", project: "", location: "" });
+    await withHost(apply, { agyOptions: { serverVersion: "1.5.27" } }, async (h) => {
+      await h.type.provider.check();
+      const res = await h.runTurn("gated-personal"), out = h.replies.join("\n") + (res.error ?? "");
+      expect([
+        res.ok,
+        outdatedPersonal.test(out),
+        out.includes("buzz://settings"),
+        h.agy.frames.filter((f) => f.method === "logout" || f.method === "authenticate").length,
+      ]).toEqual([false, true, true, 0]);
+
+      render(React.createElement(h.type.provider.DialogBody, { onClose: () => {} }));
+      fireEvent.click(screen.getByRole("button", { name: /^Sign out$/i }));
+      fireEvent.click(screen.getByRole("button", { name: /^Sign out$/i }));
+      await waitForDom(() => outdatedPersonal.test(document.body.textContent ?? ""));
+      expect([
+        h.agy.frames.filter((f) => f.method === "logout" || f.method === "authenticate").length,
+        h.store.get(SIGNED_IN_KEY) !== null,
+      ]).toEqual([0, true]);
+
+      const outRes = await h.runTurn("/logout", { senderPubkey: "owner-pubkey" });
+      const logoutReply = h.replies.at(-1) ?? "";
+      expect([
+        outRes.ok,
+        outdatedPersonal.test(logoutReply),
+        logoutReply.includes("buzz://settings"),
+        h.agy.frames.filter((f) => f.method === "logout" || f.method === "authenticate").length,
+        h.store.get(SIGNED_IN_KEY) !== null,
+      ]).toEqual([false, true, true, 0, true]);
+    });
+    cleanup(); localStorage.clear();
 
     await withHost(apply, { agyOptions: { authMethods: undefined } }, async (h) => {
       await h.type.provider.check();
@@ -2119,7 +2192,7 @@ describe("registration, capabilities, config, auth & readiness", () => {
           h.type.provider.snapshot().readiness,
         ]).toEqual([true, promptsBeforeWake, validUrl, "ready"]);
 
-        const helpRes = await h.runTurn("/help", { channelId: "c-parked", root: "r-p", senderPubkey: "peer-pubkey" });
+        const helpRes = await h.runTurn("/help", { channelId: "c-parked", root: "r-p", senderPubkey: "owner-pubkey" });
         await flush(10);
         expect([
           helpRes.ok,
@@ -2132,5 +2205,301 @@ describe("registration, capabilities, config, auth & readiness", () => {
         await waitForDom(() => screen.queryByRole("alert") === null);
       });
     } finally { clock.restore(); cleanup(); localStorage.clear(); }
+  });
+
+  it("allows Enterprise sign-out when authMethods is omitted and keeps Google <1.5.28 logout guard", async () => {
+    const entAuth = { method: "oauth-business", project: "ent-proj", location: "global" };
+    seedSignedIn(localStorage, entAuth);
+    await withHost(apply, { agyOptions: { authMethods: undefined, supportsLogout: true } }, async (h) => {
+      await h.type.provider.check();
+      const res = await h.runTurn("/logout", { senderPubkey: "owner-pubkey" });
+      expect([
+        res.ok,
+        h.agy.frames.filter((f) => f.method === "logout").length,
+        h.type.provider.snapshot().readiness,
+      ]).toEqual([true, 1, "attention"]);
+    });
+
+    localStorage.clear();
+    seedSignedIn(localStorage, { method: "oauth-personal", project: "", location: "" });
+    await withHost(apply, { agyOptions: { serverVersion: "1.5.27", authMethods: undefined, supportsLogout: true } }, async (h) => {
+      await h.type.provider.check();
+      const res = await h.runTurn("/logout", { senderPubkey: "owner-pubkey" });
+      expect([
+        res.ok,
+        h.agy.frames.filter((f) => f.method === "logout").length,
+        h.type.provider.snapshot().readiness,
+        /1\.5\.28/i.test((h.replies.at(-1) ?? "") + (res.error ?? "")),
+      ]).toEqual([false, 0, "ready", true]);
+    });
+
+    localStorage.clear();
+    seedSignedIn(localStorage, { method: "oauth-personal", project: "", location: "" });
+    await withHost(apply, { agyOptions: { serverVersion: "1.5.28", authMethods: undefined, supportsLogout: true } }, async (h) => {
+      await h.type.provider.check();
+      const res = await h.runTurn("/logout", { senderPubkey: "owner-pubkey" });
+      expect([res.ok, h.agy.frames.filter((f) => f.method === "logout").length, h.type.provider.snapshot().readiness]).toEqual([true, 1, "attention"]);
+    });
+  });
+
+  it("refreshes stale models silently in background on 30m TTL or version change without disrupting active flows", async () => {
+    const clock = useFakeClock();
+    try {
+      const freshModels = { auth: DEFAULT_AUTH, ...DEFAULT_OFFERED, refreshedAt: clock.now(), version: "1.5.28" };
+      const st = createMemoryAgentStore({
+        [AUTH_KEY]: JSON.stringify(DEFAULT_AUTH),
+        [SIGNED_IN_KEY]: JSON.stringify(DEFAULT_AUTH),
+        [MODELS_KEY]: JSON.stringify(freshModels),
+        [INSTALL_KEY]: JSON.stringify({ version: "1.5.28", installedAt: clock.now() }),
+      });
+      let bgFailRemoved: ReturnType<typeof gate<void>> | undefined;
+      await withHost(apply, {
+        agentStorage: st,
+        commandHandlers: {
+          "setup-folder": async (i?: string) => {
+            if (i?.startsWith("remove\n")) bgFailRemoved?.resolve();
+            return i === "new\n" ? "/tmp/buzz-antigravity-setup-Bg123456\n" : i?.startsWith("children\n") ? "absent\n" : "";
+          },
+        },
+      }, async (h) => {
+        await h.type.provider.check();
+        const Tab = h.type.tabs.find((t: AnyRec) => t.id === "settings").component;
+        const v1 = render(React.createElement(Tab, {
+          agent: { key: "owner/agent", config: h.defaultConfig() },
+          settingsSection: "identity",
+          save: async () => {},
+        }));
+        await flush(20);
+        expect(h.agy.spawns).toHaveLength(0);
+        v1.unmount();
+
+        h.agy.state.models = [
+          { id: "gemini-pro-next", label: "Gemini Pro Next", efforts: [{ id: "high", label: "High" }] },
+        ];
+        clock.shift(30 * 60_000 + 1_000);
+        const v2 = render(React.createElement(Tab, {
+          agent: { key: "owner/agent", config: h.defaultConfig() },
+          settingsSection: "identity",
+          save: async () => {},
+        }));
+        await h.waitForProvider(() => {
+          const raw = st.get(MODELS_KEY);
+          return !!raw && JSON.parse(raw).models?.some((m: AnyRec) => m.id === "gemini-pro-next");
+        });
+        const saved = JSON.parse(st.get(MODELS_KEY) ?? "{}");
+        expect([
+          h.type.provider.snapshot().readiness,
+          saved.models.map((m: AnyRec) => m.id),
+          saved.refreshedAt >= clock.now(),
+        ]).toEqual(["ready", ["gemini-pro-next"], true]);
+        v2.unmount();
+
+        const CM = h.type.CreateModel;
+        h.agy.state.authError = { code: -32603, message: "transient background failure" };
+        clock.shift(30 * 60_000 + 1_000);
+        const failBefore = h.agy.spawns.length;
+        bgFailRemoved = gate<void>();
+        const v3 = render(React.createElement(CM, { config: h.defaultConfig(), onChange: () => {}, disabled: false }));
+        await h.agy.waitForFrame((f) => f.method === "authenticate" && h.agy.spawns.length > failBefore);
+        await bgFailRemoved.promise;
+        await flush(10);
+        const afterFail = JSON.parse(st.get(MODELS_KEY) ?? "{}");
+        expect([h.type.provider.snapshot().readiness, afterFail.models.map((m: AnyRec) => m.id)]).toEqual(["ready", ["gemini-pro-next"]]);
+        v3.unmount();
+      });
+
+      const signedOutStore = createMemoryAgentStore();
+      const spawnsOut: AnyRec[] = [];
+      const accOut = new Account({
+        spawn: async (id, so) => { spawnsOut.push({ id, so }); return { write: async () => {}, end: async () => {}, kill: async () => {}, exited: Promise.resolve(0) }; },
+        profile: async () => "/home/tester/.local/state/buzz-antigravity\n",
+        shellKey: async () => "fake-key",
+        setupFolder: async () => "/tmp/buzz-antigravity-setup-Out12345\n",
+      }, createStore(signedOutStore, localStorage), false);
+      accOut.refreshIfStale("1.6.4");
+      await flush(10);
+      expect(spawnsOut).toHaveLength(0);
+      accOut.dispose();
+
+      const busyStore = signedStore();
+      const holdAuth = gate<void>();
+      let busySpawns = 0;
+      await withHost(apply, {
+        agentStorage: busyStore,
+        agyOptions: {
+          onFrame: async (f: AnyRec) => {
+            if (f.method === "authenticate" && busySpawns === 1) await holdAuth.promise;
+            return false;
+          },
+        },
+        onSpawn: async () => { busySpawns++; return null; },
+      }, async (h) => {
+        const acc = new Account({
+          spawn: h.agy.spawn,
+          profile: async () => "/home/tester/.local/state/buzz-antigravity\n",
+          shellKey: async () => "fake-key",
+          setupFolder: async (i?: string) => (i === "new\n" ? "/tmp/buzz-antigravity-setup-Busy1234\n" : ""),
+        }, createStore(busyStore, localStorage), false);
+        const manual = acc.refresh();
+        await h.agy.waitForFrame((f) => f.method === "authenticate");
+        acc.refreshIfStale("1.6.4");
+        await flush(10);
+        expect(h.agy.spawns).toHaveLength(1);
+        holdAuth.resolve();
+        expect(await manual).toBeUndefined();
+        acc.dispose();
+      });
+    } finally { clock.restore(); cleanup(); localStorage.clear(); }
+  });
+
+  it("confirms sign-out via disposable probe before invalidating and keeps sign-in on crash-log keyring network error", async () => {
+    seedSignedIn();
+    let authCalls = 0;
+    await withHost(apply, {
+      agyOptions: {
+        onFrame: (f: AnyRec, ctx: AnyRec) => {
+          if (f.method === "authenticate" && ++authCalls === 1) {
+            ctx.emit({ id: f.id, error: { code: -32000, message: "Transient unauth" } });
+            return true;
+          }
+          return false;
+        },
+      },
+    }, async (h) => {
+      await h.type.provider.check();
+      const r1 = await h.runTurn("transient-auth");
+      expect([
+        r1.ok,
+        Boolean(r1.signedOut),
+        h.type.provider.snapshot().readiness,
+        h.agy.spawns.length,
+        h.agy.spawns[1].args.some((a: string) => a.endsWith("-helper")),
+      ]).toEqual([false, false, "ready", 2, true]);
+      const r2 = await h.runTurn("recovers-next");
+      expect(r2.ok).toBe(true);
+    });
+
+    localStorage.clear(); seedSignedIn();
+    await withHost(apply, {
+      agyOptions: { authError: { code: -32000, message: "Real sign-out" } },
+    }, async (h) => {
+      await h.type.provider.check();
+      const r = await h.runTurn("confirmed-sign-out");
+      expect([
+        r.ok,
+        r.signedOut,
+        Boolean(r.connectionLost),
+        h.type.provider.snapshot().readiness,
+        h.agy.spawns.some((s) => s.args.some((a: string) => a.endsWith("-helper"))),
+      ]).toEqual([false, true, false, "attention", true]);
+    });
+
+    const outageLines = [
+      "I0415 12:00:00.000000 12345 server.go:90] ACP Request received: authenticate",
+      "I0415 12:00:00.100000 12345 keyring.go:100] keyringAuth: loaded token",
+      "W0415 12:00:01.000000 12345 keyring.go:142] keyringAuth: token validation failed due to network error: dial tcp: i/o timeout",
+    ].join("\n");
+    const authRejectLines = [
+      "I0415 12:01:00.000000 12345 server.go:90] ACP Request received: authenticate",
+      "I0415 12:01:00.100000 12345 keyring.go:100] keyringAuth: loaded token",
+      "W0415 12:01:00.500000 12345 keyring.go:142] keyringAuth: invalid_grant",
+    ].join("\n");
+    expect([
+      isCrashLogKeyringNetworkError(`DF 99999\nLOG\n==> acp-1.log <==\n${outageLines}\n\n==> acp-2.log <==\n${authRejectLines}\n`),
+      isCrashLogKeyringNetworkError(`DF 99999\nLOG\n==> acp-1.log <==\n${authRejectLines}\n\n==> acp-2.log <==\n${outageLines}\n`),
+      isCrashLogKeyringNetworkError(`DF 99999\nLOG\n==> acp-1.log <==\n${outageLines}\n\n==> acp-2.log <==\n`),
+      isCrashLogKeyringNetworkError(`LOG\n${outageLines}\n${authRejectLines}\n`),
+      isCrashLogKeyringNetworkError(`LOG\n${authRejectLines}\n${outageLines}\n`),
+    ]).toEqual([false, true, false, false, true]);
+
+    localStorage.clear(); seedSignedIn();
+    await withHost(apply, {
+      commandHandlers: {
+        "setup-folder": async (i?: string) => {
+          if (i?.startsWith("crash-log\n")) {
+            return `DF 99999\nLOG\n==> acp-1.log <==\n${outageLines}\n\n==> acp-2.log <==\n${authRejectLines}\n`;
+          }
+          return i === "new\n" ? "/tmp/buzz-antigravity-setup-Off23456\n" : i?.startsWith("children\n") ? "absent\n" : "";
+        },
+      },
+      agyOptions: { authError: { code: -32000, message: "Unauth" } },
+    }, async (h) => {
+      await h.type.provider.check();
+      const r = await h.runTurn("stale-outage-signed-out");
+      expect([r.ok, r.signedOut, Boolean(r.connectionLost), h.type.provider.snapshot().readiness]).toEqual([false, true, false, "attention"]);
+    });
+
+    localStorage.clear(); seedSignedIn();
+    const crashTargets: string[] = [];
+    await withHost(apply, {
+      commandHandlers: {
+        "setup-folder": async (i?: string) => {
+          if (i?.startsWith("crash-log\n")) {
+            crashTargets.push(i);
+            return `LOG\n${outageLines}\n`;
+          }
+          return i === "new\n" ? "/tmp/buzz-antigravity-setup-Off12345\n" : i?.startsWith("children\n") ? "absent\n" : "";
+        },
+      },
+      agyOptions: { authError: { code: -32603, message: "No browser is available here" } },
+    }, async (h) => {
+      await h.type.provider.check();
+      const r = await h.runTurn("keyring-offline");
+      const out = h.replies.join("\n") + (r.error ?? "");
+      expect([
+        r.ok,
+        Boolean(r.signedOut),
+        r.connectionLost,
+        h.type.provider.snapshot().readiness,
+        out.includes(copy.error.authOffline),
+        crashTargets.length > 0,
+      ]).toEqual([false, false, true, "ready", true, true]);
+    });
+  });
+
+  it("handles eligibility failures, trims shell GEMINI_API_KEY, classifies ENOEXEC/EACCES spawns, and leaves NO_PROXY unset in spawn env", async () => {
+    await withHost(apply, {
+      agyOptions: { authError: { code: -32603, message: "Eligibility check failed: region unsupported\nsecret-tail" } },
+    }, async (h) => {
+      await h.type.provider.check();
+      render(React.createElement(h.type.provider.DialogBody, { onClose: () => {} }));
+      fireEvent.change(screen.getByRole("combobox", { name: /sign-in method|method/i }), { target: { value: "gemini-api-key" } });
+      fireEvent.click(screen.getByRole("button", { name: /connect/i }));
+      await waitForDom(() => /eligibility check failed: region unsupported/i.test(document.body.textContent ?? ""));
+      expect(document.body.textContent).not.toContain("secret-tail");
+    });
+    cleanup();
+
+    localStorage.clear(); seedSignedIn();
+    await withHost(apply, {
+      shellKey: "  trimmed-api-key \n",
+      commandHandlers: {
+        profile: async () => "/home/tester/.local/state/buzz-antigravity\n\n",
+      },
+    }, async (h) => {
+      expect((await h.runTurn("trim-and-preserve-noproxy")).ok).toBe(true);
+      const env = h.agy.spawns[0].env;
+      expect([env.GEMINI_API_KEY, "NO_PROXY" in env, "no_proxy" in env]).toEqual(["trimmed-api-key", false, false]);
+    });
+
+    localStorage.clear(); seedSignedIn();
+    await withHost(apply, {
+      onSpawn: async () => { throw Object.assign(new Error("spawn agy ENOEXEC"), { code: "ENOEXEC" }); },
+    }, async (h) => {
+      const r = await h.runTurn("wrong-arch"), out = h.replies.join("\n") + (r.error ?? "");
+      expect([r.ok, out.includes(copy.error.wrongArchitecture)]).toEqual([false, true]);
+    });
+
+    localStorage.clear();
+    await withHost(apply, {
+      onSpawn: async () => { throw Object.assign(new Error("spawn agy EACCES"), { code: "EACCES" }); },
+    }, async (h) => {
+      await h.type.provider.check();
+      render(React.createElement(h.type.provider.DialogBody, { onClose: () => {} }));
+      fireEvent.change(screen.getByRole("combobox", { name: /sign-in method|method/i }), { target: { value: "gemini-api-key" } });
+      fireEvent.click(screen.getByRole("button", { name: /connect/i }));
+      await waitForDom(() => (document.body.textContent ?? "").includes(copy.error.permissionDenied));
+      expect(document.body.textContent).toContain(copy.error.permissionDenied);
+    });
   });
 });

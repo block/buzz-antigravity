@@ -9,6 +9,7 @@ import type { ReleasedCommands } from "./work";
 const second = 1000, minute = 60_000, hour = 60 * minute, encoder = new TextEncoder();
 export const PROMPT_SILENCE_MS = 15 * minute, SILENCE_OUTCOME_TIMEOUT_MS = 5000, HOLD_PROBE_TIMEOUT_MS = 10000;
 export const UNSETTLED_REPLY_VERIFY_MS = 10 * second, UNSETTLED_REPLY_MAX_RETRIES = 2, ADC_MAX_PROCESS_AGE_MS = 45 * minute;
+const HOOK_CONTINUE_BASELINE_MAX_RETRIES = 3;
 export const CLOCK_SLICE_MS = minute, HOST_SLEEP_TOLERANCE_MS = 10000, HOLD_SILENCE_MS = 30 * minute;
 export const SCHEDULE_HOLD_MAX_MS = 4 * hour, OPEN_REPLY_MS = 2 * minute, HOLD_QUIET_MS = 3000;
 export const UNREQUESTED_CANCEL_EXIT_GRACE_MS = 3000, CANCEL_WAIT_MS = 15000;
@@ -220,6 +221,25 @@ function shiftToolProgress(carry: MutableCarryover, delta: number) {
 export const pendingQuestion = (s: Pick<TurnCarryover, "asking" | "tools">) => !!s.asking && s.tools.get(s.asking.id)?.status === "pending";
 const toolFrame = (f: Json) => (f.sessionUpdate === "tool_call" || f.sessionUpdate === "tool_call_update") && typeof f.toolCallId === "string";
 const sleepTime = (now: number, expected: number) => now - expected > HOST_SLEEP_TOLERANCE_MS ? now - expected : 0;
+export function scheduleSleepAware(fn: () => void, ms: number, clock: () => number = Date.now) {
+  let cancelled = false, timer: ReturnType<typeof setTimeout> | undefined;
+  let deadline = clock() + Math.max(0, ms);
+  const armNext = (now: number) => {
+    if (cancelled) return;
+    const delay = Math.min(CLOCK_SLICE_MS, Math.max(0, deadline - now));
+    const expected = now + delay;
+    timer = setTimeout(() => {
+      timer = undefined;
+      if (cancelled) return;
+      const fired = clock();
+      deadline += sleepTime(fired, expected);
+      if (fired >= deadline) { cancelled = true; fn(); }
+      else armNext(fired);
+    }, delay);
+  };
+  armNext(clock());
+  return () => { cancelled = true; clearTimeout(timer); timer = undefined; };
+}
 const parkDeadline = (p: Parked) => Math.max(p.at, p.carryover.last) + PARK_IDLE_MS;
 
 function recordFrame(state: MutableCarryover, frame: Json, now: number, seq: number) {
@@ -239,7 +259,8 @@ function recordFrame(state: MutableCarryover, frame: Json, now: number, seq: num
       state.asking = { ...state.asking, text: state.asking.text + frame.content.text };
     return;
   }
-  const id = frame.toolCallId, tool: TrackedTool = { seq, ...prevTool, progressAt: now };
+  const id = frame.toolCallId, freshCall = kind === "tool_call" && finished(prevTool);
+  const tool: TrackedTool = freshCall ? { seq, status: "pending", progressAt: now } : { seq, ...prevTool, progressAt: now };
   for (const k of ["name", "title", "kind", "status"] as const) if (typeof frame[k] === "string") tool[k] = frame[k];
   const swarm = frame._meta?.antigravity?.swarm, action = swarm?.action ?? frame.rawInput?.action;
   if (swarm?.tool === "swarm") tool.name = "swarm";
@@ -256,6 +277,10 @@ function recordFrame(state: MutableCarryover, frame: Json, now: number, seq: num
   const childId = frame.rawOutput?.conversation_id;
   if (typeof childId === "string" && isNativeId(childId.trim())) tool.childSession = childId.trim();
   state.tools.set(id, tool);
+  if (freshCall) {
+    if (state.asking?.id === id) state.asking = undefined;
+    if (state.children.get(id)?.status === "finished") state.children.delete(id);
+  }
   const externalMcp = !!(tool.mcp || tool.proxied);
   if (externalMcp) {
     state.children.delete(id);
@@ -291,7 +316,7 @@ export type WarmConversationMeta = { system: string; instructions: string; scope
 export type Parked = {
   period: string; at: number; carryover: MutableCarryover; frames: { frame: Json; bytes: number }[];
   toolFrameIdx?: Map<string, number>;
-  bytes: number; wakes: number; supportsWake: boolean;
+  bytes: number; wakes: number; supportsWake: boolean; wakeFromFrame?: boolean;
   pin?: { since?: number; recheck: number; probe?: number; reason?: "live" | "released_command" };
 };
 type WarmIo = {
@@ -360,11 +385,19 @@ function createWarm(io: WarmIo) {
     arm(now);
     if (first) io.requestWake(p.period);
   }
+  function onHeldCancelled(now: number, nextPeriod: string, hasOtherHeld: boolean) {
+    const p = parking;
+    if (phase !== "parked_waking" || !p || hasOtherHeld || p.wakeFromFrame) return;
+    phase = "parked_quiet";
+    p.wakes = Math.max(0, p.wakes - 1);
+    p.period = nextPeriod;
+    arm(now);
+  }
   return {
     get phase() { return phase; }, set phase(v: WarmPhase) { phase = v; },
     get parking() { return parking; }, set parking(v: Parked | undefined) { parking = v; },
     get parked() { return isParked(); },
-    isCurrentWake, onLiveWork, onHeldRequest, requestClose,
+    isCurrentWake, onLiveWork, onHeldRequest, onHeldCancelled, requestClose,
     park(now: number, period: string, carryover: TurnCarryover, wakes: number, supportsWake = true) {
       if (phase !== "busy" && phase !== "acquiring") return;
       parking = { period, at: now, carryover: cloneCarryover(carryover), wakes, supportsWake, frames: [], toolFrameIdx: new Map(), bytes: 0 };
@@ -392,9 +425,10 @@ function createWarm(io: WarmIo) {
         const pos = p.frames.push({ frame: data, bytes }) - 1;
         if (isTool) {
           const map = p.toolFrameIdx ??= new Map();
-          if (!map.has(frame.toolCallId)) map.set(frame.toolCallId, pos);
+          if (frame.sessionUpdate === "tool_call" || !map.has(frame.toolCallId)) map.set(frame.toolCallId, pos);
         }
       }
+      if (evidence && isParked() && p.supportsWake) p.wakeFromFrame = true;
       if (waking) onHeldRequest(now); else arm(now);
     },
     onWakeDropped(period: string) { if (phase === "parked_waking" && isCurrentWake(period)) requestClose("dropped"); },
@@ -469,7 +503,7 @@ export function selectRoom<T extends QuietSlot>(slots: readonly T[], frees: (slo
     ?? pickOldest(eligible.filter(s => isReleasedCommandSlot(s, at)));
 }
 
-export type TurnPhase = "prompting" | "verifying_unsettled_reply" | "probing_silence_work" | "probing_silence_outcome" | "holding" | "probing_hold_outcome" | "waiting_steers" | "cancelling" | "awaiting_cancel_exit" | "draining_failure" | "ended";
+export type TurnPhase = "prompting" | "verifying_unsettled_reply" | "probing_silence_work" | "probing_silence_outcome" | "awaiting_resume" | "holding" | "probing_hold_outcome" | "waiting_steers" | "cancelling" | "awaiting_cancel_exit" | "draining_failure" | "ended";
 export type TurnEnd = { outcome: "ok" | "stopped" | "failed"; failure?: TurnFailure; retired?: boolean; reportBackground?: true; hookTerminated?: true; detached?: true };
 export type HookContinueBaselineContext = { preStopMax?: number; preStopInode?: string; hookContinuedAt: number; continuationsSinceBaseline: number };
 export type HookContinueBaselineResult = { status: "resolved"; log: SessionLog } | { status: "ambiguous" } | { status: "failed" };
@@ -483,6 +517,7 @@ export type TurnIo = {
   seedSwarm(seq: number): void; probeSwarm(seq: number): void;
   probePendingReply(seq: number, includeUser: boolean): void; captureBaseline(includeUser: boolean): void;
   probeChildren(seq: number, children: ChildRoster): void;
+  onAwaitingResume?(delayMs: number): void;
   sendContinue(): void; sendFollowUp(): void; requireRestart(): void;
   terminalizeTools(ids: readonly string[], status: "cancelled" | "failed"): void;
   reportChildFrame(frame: Json): void;
@@ -497,13 +532,13 @@ export function createTurnMachine(options: TurnOptions, io: TurnIo) {
   let firstBaseline: SessionLog | undefined, holdBaseline: SessionLog | undefined, promptLog: SessionLog | undefined;
   let state: MutableCarryover = options.carryover ? cloneCarryover(options.carryover) : emptyCarryover(options.now);
   let heard = options.now, agentHeard = options.now, toolProgress = options.now;
-  let quietUntil: number | undefined, verifyAt: number | undefined, cancelUntil = 0, timerAt: number | undefined;
+  let quietUntil: number | undefined, verifyAt: number | undefined, resumeAt: number | undefined, cancelUntil = 0, timerAt: number | undefined;
   let childPoll: { next: number; delay: number; token?: string } | undefined;
   let readingChildren: { seq: number; again: boolean; discovery: boolean } | undefined;
-  let childProbe = 0, replyProbe = 0, silenceProbe = 0, verifyProbe = 0, verifyRetries = 0, holdProbe = 0, hookContinueProbe = 0;
+  let childProbe = 0, replyProbe = 0, silenceProbe = 0, verifyProbe = 0, verifyRetries = 0, holdProbe = 0, hookContinueProbe = 0, hookContinueRetries = 0;
   let readingReply: number | undefined, wire = false, steerCount = 0, openTools = 0;
   let advanced = 1, toolEpoch = 1, swarms: Map<string, string> | undefined, swarmSeed = 0, nextSwarmSeed = 0, stopsSwarmWork = false;
-  let answered = false, sentTool = false, human = false, steered = false, followUp = false, enteredHold = false, compactLog = false, hookTerminated = false;
+  let answered = false, sentTool = false, human = false, steered = false, followUp = false, blankRetried = false, enteredHold = false, compactLog = false, hookTerminated = false;
   let unsettledReplySeen = false, awaitingContinuationOutput = false;
   type WireInputState =
     | { kind: "idle" }
@@ -566,7 +601,7 @@ export function createTurnMachine(options: TurnOptions, io: TurnIo) {
     continuationsSinceBaseline: Math.max(1, continuationsSinceBaseline),
   });
   const canArmBaselineVerify = () =>
-    !hasUncertainSteerInputs() && (promptLog !== undefined || hookContinueBaseline === "ambiguous" || hookContinueBaseline === "acquiring");
+    !hasUncertainSteerInputs() && (promptLog !== undefined || hookContinueBaseline === "needed" || hookContinueBaseline === "ambiguous" || hookContinueBaseline === "acquiring");
 
   const mergeSwarms = (base: ReadonlyMap<string, string> | undefined, next?: ReadonlyMap<string, string>) => {
     if (!base?.size && !next?.size) return;
@@ -574,12 +609,12 @@ export function createTurnMachine(options: TurnOptions, io: TurnIo) {
     if (next) for (const [id, tok] of next) merged.set(id, tok);
     return merged;
   };
-  const takeSnap = (p: "prompting" | "holding" | "waiting_steers") => ({
+  const takeSnap = (p: "prompting" | "holding" | "waiting_steers" | "awaiting_resume") => ({
     stamp: toolProgress, heard, agentHeard, wire, promptLog, holdLog: holdBaseline, phase: p, wakes,
     asking: state.asking, swarmSeed, swarms, enteredHold: enteredHold || phase === "probing_hold_outcome",
     compactLog, answered, sentTool, human, steered, wireInputs, hookTerminated, unsettledReplySeen, awaitingContinuationOutput,
     hookContinueBaseline: (hookContinueBaseline === "acquiring" ? "needed" : hookContinueBaseline) as HookContinueBaselineState,
-    preStopMax, preStopInode, hookContinuedAt, continuationsSinceBaseline,
+    hookContinueRetries, preStopMax, preStopInode, hookContinuedAt, continuationsSinceBaseline, resumeAt, continued,
   });
   const previous = new Map<number, ReturnType<typeof takeSnap>>();
   const curPhase = () => phase, curReading = () => readingChildren;
@@ -608,7 +643,7 @@ export function createTurnMachine(options: TurnOptions, io: TurnIo) {
   const armSilence = (now: number) => arm(now, Math.min(heard + PROMPT_SILENCE_MS, verifyAt ?? Infinity));
   const bumpSilence = (now: number) => { heard = agentHeard = now; armSilence(now); };
   const canVerifyUnsettled = (now: number) => {
-    if (wire || hasUncertainSteerInputs() || promptLog === undefined && hookContinueBaseline !== "ambiguous" || awaitingContinuationOutput || steerCount || state.replyOpen || pendingQuestion(state) || answered && !sentTool && !followUp || curReading()) return false;
+    if (wire || hasUncertainSteerInputs() || promptLog === undefined && hookContinueBaseline !== "needed" && hookContinueBaseline !== "ambiguous" || awaitingContinuationOutput || steerCount || state.replyOpen || pendingQuestion(state) || answered && !sentTool && !followUp || curReading()) return false;
     for (const t of state.tools.values()) if (!finished(t) && !isDetachableCommand(t)) return false;
     const b = busy(now);
     return !b.blocked && (!b.command || !!options.canDetachCommands);
@@ -656,18 +691,31 @@ export function createTurnMachine(options: TurnOptions, io: TurnIo) {
   }
   function stop(result: TurnEnd, now: number) {
     if (phase === "ended") return;
-    verifyAt = undefined; verifyProbe++;
+    verifyAt = undefined; resumeAt = undefined; verifyProbe++;
     phase = "ended"; state.last = Math.max(state.last, now);
     clearTimer(); io.disableSteer();
     if (result.failure?.broken) io.forgetSession();
     io.finish(result);
   }
-  function terminalize(status: "cancelled" | "failed", keepChildren = false) {
+  function terminalize(status: "cancelled" | "failed", keepChildren = false, keepCommands = false) {
     const ids: string[] = [];
-    for (const [id, t] of state.tools) if (!finished(t) && (!keepChildren || !state.children.has(id))) ids.push(id);
+    for (const [id, t] of state.tools) {
+      if (finished(t)) continue;
+      if (keepChildren && state.children.has(id)) continue;
+      if (keepCommands && isDetachableCommand(t)) continue;
+      ids.push(id);
+    }
     if (ids.length) io.terminalizeTools(ids, status);
-    if (keepChildren) {
-      for (const id of [...state.tools.keys()]) if (!state.children.has(id)) state.tools.delete(id);
+    if (keepChildren || keepCommands) {
+      for (const [id, t] of [...state.tools.entries()]) {
+        if (keepChildren && state.children.has(id)) continue;
+        if (keepCommands && isDetachableCommand(t)) {
+          state.tools.set(id, { ...t, detached: "released" });
+          continue;
+        }
+        state.tools.delete(id);
+      }
+      if (!keepChildren) state.children.clear();
     } else {
       state.tools.clear();
       state.children.clear();
@@ -676,8 +724,10 @@ export function createTurnMachine(options: TurnOptions, io: TurnIo) {
   function complete(now: number) { clearTimer(); if (steerCount) { phase = "waiting_steers"; return; } stop({ outcome: "ok", ...(hookTerminated && { hookTerminated: true }) }, now); }
   function fail(failure: TurnFailure, now: number, restart: boolean, preserve = true) {
     if (restart) io.requireRestart();
-    terminalize("failed", preserve && !failure.quota);
-    const res: TurnEnd = { outcome: "failed", failure, ...(hasParkedWork(state, now) && { reportBackground: true }) };
+    const keepChildren = preserve && !failure.quota;
+    const keepCommands = preserve && !restart && !failure.broken && !failure.signInRequired && !failure.verificationRequired;
+    terminalize("failed", keepChildren, keepCommands);
+    const res: TurnEnd = { outcome: "failed", failure, ...((hasParkedWork(state, now) || hasReleasedRunningCommand(state, now)) && { reportBackground: true }) };
     if (openTools) { drain = res; phase = "draining_failure"; clearTimer(); io.disableSteer(); io.drainTools(); }
     else stop(res, now);
   }
@@ -724,8 +774,20 @@ export function createTurnMachine(options: TurnOptions, io: TurnIo) {
     } else onSilenceLog(++silenceProbe, now);
   }
   function errorOutcome(failure: TurnFailure, now: number, restart = true) {
-    if (failure.retry && !continued && !hookTerminated) { continued = failure; phase = "prompting"; clearTimer(); io.sendContinue(); }
-    else fail(failure, now, restart);
+    if (failure.retry && !continued && !hookTerminated) {
+      continued = failure;
+      clearTimer();
+      const delay = failure.resumeDelayMs ?? 0;
+      if (delay > 0) {
+        phase = "awaiting_resume";
+        resumeAt = now + delay;
+        io.onAwaitingResume?.(delay);
+        arm(now, resumeAt);
+      } else {
+        phase = "prompting";
+        io.sendContinue();
+      }
+    } else fail(failure, now, restart);
   }
   function settleSteers(now: number) {
     if (phase !== "waiting_steers" || steerCount) return;
@@ -777,18 +839,20 @@ export function createTurnMachine(options: TurnOptions, io: TurnIo) {
       const prev = phase, hadPrior = promptSeq !== 0 || prev !== "prompting";
       const priorWireInputs = wireInputs;
       if (isHuman && hadPrior)
-        previous.set(promptSeq, takeSnap(prev === "waiting_steers" ? prev : isHoldPhase() ? "holding" : "prompting"));
+        previous.set(promptSeq, takeSnap(prev === "waiting_steers" || prev === "awaiting_resume" ? prev : isHoldPhase() ? "holding" : "prompting"));
       else previous.clear();
       steered = isHuman && hadPrior;
       wireInputs = advanceWireInputs(priorWireInputs, baseline, steered);
       const resumeSilence = promptSeq !== 0 && !wire && isWatching(prev);
       cancelVerify();
+      resumeAt = undefined;
+      if (prev === "awaiting_resume" && isHuman) continued = undefined;
       if (!promptSeq) firstBaseline = baseline;
       promptSeq = seq; promptLog = baseline; holdBaseline = readingReply = state.asking = undefined;
       if (prev === "probing_silence_work") silenceProbe++;
       if (prev === "probing_hold_outcome") holdProbe++;
       wire = answered = sentTool = unsettledReplySeen = awaitingContinuationOutput = false;
-      hookContinueBaseline = "idle"; preStopMax = preStopInode = hookContinuedAt = undefined; continuationsSinceBaseline = 0; hookContinueProbe++;
+      hookContinueBaseline = "idle"; hookContinueRetries = 0; preStopMax = preStopInode = hookContinuedAt = undefined; continuationsSinceBaseline = 0; hookContinueProbe++;
       if (hadPrior) hookTerminated = false;
       phase = "prompting";
       if (isHuman) { human = true; wakes = 0; }
@@ -811,6 +875,7 @@ export function createTurnMachine(options: TurnOptions, io: TurnIo) {
         if (removed.awaitingContinuationOutput) { prior.awaitingContinuationOutput = true; prior.unsettledReplySeen = false; }
         if ((removed.hookContinueBaseline === "needed" || removed.hookContinueBaseline === "ambiguous") && prior.promptLog === undefined) {
           prior.hookContinueBaseline = prior.hookContinueBaseline === "needed" || removed.hookContinueBaseline === "needed" ? "needed" : "ambiguous";
+          prior.hookContinueRetries = Math.max(prior.hookContinueRetries, removed.hookContinueRetries);
           if (prior.preStopMax === undefined) { prior.preStopMax = removed.preStopMax; prior.preStopInode = removed.preStopInode; }
           if (removed.hookContinuedAt !== undefined)
             prior.hookContinuedAt = prior.hookContinuedAt !== undefined ? Math.max(prior.hookContinuedAt, removed.hookContinuedAt) : removed.hookContinuedAt;
@@ -848,15 +913,20 @@ export function createTurnMachine(options: TurnOptions, io: TurnIo) {
       awaitingContinuationOutput ||= s.awaitingContinuationOutput;
       unsettledReplySeen = awaitingContinuationOutput ? false : s.unsettledReplySeen;
       if (promptLog !== undefined) {
-        hookContinueBaseline = "idle"; preStopMax = preStopInode = hookContinuedAt = undefined; continuationsSinceBaseline = 0;
+        hookContinueBaseline = "idle"; hookContinueRetries = 0; preStopMax = preStopInode = hookContinuedAt = undefined; continuationsSinceBaseline = 0;
       } else {
-        hookContinueBaseline = s.hookContinueBaseline; preStopMax = s.preStopMax; preStopInode = s.preStopInode;
+        hookContinueBaseline = s.hookContinueBaseline; hookContinueRetries = s.hookContinueRetries; preStopMax = s.preStopMax; preStopInode = s.preStopInode;
         hookContinuedAt = s.hookContinuedAt; continuationsSinceBaseline = s.continuationsSinceBaseline;
       }
+      resumeAt = s.resumeAt; continued = s.continued;
       hookContinueProbe++;
       enteredHold = s.enteredHold || toolProgress > s.stamp; quietUntil = readingReply = undefined;
       if (phase === "holding") evaluate(now);
       else if (phase === "waiting_steers") settleSteers(now);
+      else if (phase === "awaiting_resume") {
+        if (resumeAt !== undefined && now >= resumeAt && !steerCount) { resumeAt = undefined; phase = "prompting"; clearTimer(); io.sendContinue(); }
+        else if (resumeAt !== undefined) arm(now, resumeAt);
+      }
       else if (wire) { clearTimer(); arm(now); } else armSilence(now);
     },
     onPromptWireSettled(seq: number) { if (seq === promptSeq && !inactive()) { cancelVerify(); wire = true; steered = false; wireInputs = { kind: "idle" }; phase = "prompting"; clearTimer(); } },
@@ -986,9 +1056,11 @@ export function createTurnMachine(options: TurnOptions, io: TurnIo) {
         else continuationsSinceBaseline++;
         hookContinuedAt = now;
         hookContinueBaseline = "needed";
+        hookContinueRetries = 0;
       } else {
         preStopMax = preStopInode = hookContinuedAt = undefined; continuationsSinceBaseline = 0;
         hookContinueBaseline = "idle";
+        hookContinueRetries = 0;
       }
       for (const snap of previous.values()) {
         const snapPrev = snap.promptLog;
@@ -1002,9 +1074,11 @@ export function createTurnMachine(options: TurnOptions, io: TurnIo) {
           else snap.continuationsSinceBaseline++;
           snap.hookContinuedAt = now;
           snap.hookContinueBaseline = "needed";
+          snap.hookContinueRetries = 0;
         } else {
           snap.preStopMax = snap.preStopInode = snap.hookContinuedAt = undefined; snap.continuationsSinceBaseline = 0;
           snap.hookContinueBaseline = "idle";
+          snap.hookContinueRetries = 0;
         }
       }
       if (!wire && isWatching()) {
@@ -1022,6 +1096,7 @@ export function createTurnMachine(options: TurnOptions, io: TurnIo) {
       if (seq !== hookContinueProbe || hookContinueBaseline !== "acquiring" || inactive() && !retiring()) return;
       if (res.status === "resolved") {
         hookContinueBaseline = "idle";
+        hookContinueRetries = 0;
         preStopMax = preStopInode = hookContinuedAt = undefined; continuationsSinceBaseline = 0;
         const freshLog = res.log;
         promptLog = freshLog.type === 15 && freshLog.status !== 3 && freshLog.max >= 0
@@ -1040,8 +1115,9 @@ export function createTurnMachine(options: TurnOptions, io: TurnIo) {
         }
         return;
       }
-      if (res.status === "ambiguous") {
-        hookContinueBaseline = "ambiguous";
+      if (res.status === "ambiguous" || res.status === "failed" && hookContinueRetries + 1 < HOOK_CONTINUE_BASELINE_MAX_RETRIES) {
+        if (res.status === "failed") { hookContinueRetries++; hookContinueBaseline = "needed"; }
+        else hookContinueBaseline = "ambiguous";
         if (phase === "probing_silence_outcome") {
           onSilenceLog(silenceProbe, now);
         } else if (phase === "verifying_unsettled_reply") {
@@ -1151,7 +1227,7 @@ export function createTurnMachine(options: TurnOptions, io: TurnIo) {
     onHoldLog(seq: number, now: number, after?: SessionLog, failure?: TurnFailure) {
       if (phase !== "probing_hold_outcome" || seq !== holdProbe) return;
       const row = holdBaseline && logStepAfter(holdBaseline, after), err = failure ?? turnFailure("end_turn", row, now);
-      if (err) return errorOutcome(err, now);
+      if (err) return errorOutcome(err, now, !err.keepProcess);
       const b = busy(now);
       if (b.blocked || curReading() || b.command && now < b.commandDeadline) {
         holdBaseline = row ?? holdBaseline; phase = "holding"; enteredHold = true; quietUntil = undefined;
@@ -1159,13 +1235,13 @@ export function createTurnMachine(options: TurnOptions, io: TurnIo) {
       } else complete(now);
     },
     onContinuationFailed(seq: number, now: number, survives: boolean) { if (seq === promptSeq && continued && phase === "prompting") fail(continued, now, true, survives); },
-    onPromptSettled(seq: number, now: number, reason: string, opts: { requested?: boolean; failure?: TurnFailure; errorMessage?: string; holdBaseline?: SessionLog; keepProcess?: boolean } = {}) {
-      if (seq !== promptSeq || retiring() || phase === "ended" || phase === "draining_failure" || phase === "awaiting_cancel_exit") return;
+    onPromptSettled(seq: number, now: number, reason: string, opts: { requested?: boolean; failure?: TurnFailure; errorMessage?: string; holdBaseline?: SessionLog; keepProcess?: boolean; blankReply?: boolean } = {}) {
+      if (seq !== promptSeq || retiring() || phase === "awaiting_resume" || phase === "ended" || phase === "draining_failure" || phase === "awaiting_cancel_exit") return;
       cancelVerify();
       previous.clear();
       if (opts.requested || phase === "cancelling") return finishStopped(now);
       if (reason === "cancelled") { phase = "awaiting_cancel_exit"; cancelUntil = now + UNREQUESTED_CANCEL_EXIT_GRACE_MS; io.disableSteer(); return arm(now, cancelUntil); }
-      if (opts.failure) return errorOutcome(opts.failure, now, !opts.keepProcess);
+      if (opts.failure) return errorOutcome(opts.failure, now, !(opts.keepProcess || opts.failure.keepProcess));
       const msg = reason === "error" ? opts.errorMessage || copy.error.providerTurnFailed
         : reason === "max_tokens" ? copy.error.maxTokens : reason === "max_turn_requests" ? copy.error.maxTurnRequests : undefined;
       if (msg) return fail({ message: msg, broken: false, retry: false }, now, false);
@@ -1174,6 +1250,11 @@ export function createTurnMachine(options: TurnOptions, io: TurnIo) {
       const ask = question(state);
       if (ask) { io.postQuestion(ask); return complete(now); }
       if (answered && !sentTool && !followUp) { followUp = true; clearTimer(); return io.sendFollowUp(); }
+      if (opts.blankReply && !sentTool && !blankRetried && !curReading() && !busy(now).blocked && !busy(now).command) {
+        blankRetried = true;
+        clearTimer();
+        return io.sendFollowUp();
+      }
       if (options.postPromptStream === false) return complete(now);
       state.replyOpen = false; holdBaseline = opts.holdBaseline;
       const b = busy(now); hold(now, b.blocked || b.command);
@@ -1186,6 +1267,10 @@ export function createTurnMachine(options: TurnOptions, io: TurnIo) {
       if (phase === "cancelling" || phase === "awaiting_cancel_exit") {
         cancelUntil += sleep;
         if (now < cancelUntil) arm(now, cancelUntil); else finishStopped(now, phase === "cancelling");
+      } else if (phase === "awaiting_resume") {
+        if (resumeAt !== undefined) resumeAt += sleep;
+        if (resumeAt !== undefined && now < resumeAt) arm(now, resumeAt);
+        else if (!steerCount) { resumeAt = undefined; phase = "prompting"; clearTimer(); io.sendContinue(); }
       } else if (phase === "holding") evaluate(now);
       else if (phase === "prompting" && !wire) {
         if (sleep) { heard = agentHeard = now; if (verifyAt !== undefined) verifyAt += sleep; }
@@ -1193,7 +1278,7 @@ export function createTurnMachine(options: TurnOptions, io: TurnIo) {
           verifyAt = undefined;
           if (canVerifyUnsettled(now)) {
             if (promptLog === undefined) {
-              if (hookContinueBaseline === "ambiguous" && io.probeHookContinueBaseline) {
+              if ((hookContinueBaseline === "needed" || hookContinueBaseline === "ambiguous") && io.probeHookContinueBaseline) {
                 phase = "verifying_unsettled_reply";
                 hookContinueBaseline = "acquiring";
                 return io.probeHookContinueBaseline(++hookContinueProbe, hookContinueCtx(now));
@@ -1220,6 +1305,10 @@ export function createTurnMachine(options: TurnOptions, io: TurnIo) {
     },
     onSteerSettled(now: number) {
       steerCount = Math.max(0, steerCount - 1);
+      if (phase === "awaiting_resume" && !steerCount && resumeAt !== undefined) {
+        if (now >= resumeAt) { resumeAt = undefined; phase = "prompting"; clearTimer(); io.sendContinue(); return; }
+        arm(now, resumeAt);
+      }
       if (!wire && phase === "prompting" && !steerCount && unsettledReplySeen && !awaitingContinuationOutput && canArmBaselineVerify() && !pendingQuestion(state) && !io.hasOpenHooks?.()) {
         verifyAt = now + UNSETTLED_REPLY_VERIFY_MS;
         armSilence(now);

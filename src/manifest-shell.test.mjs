@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, truncateSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { auditManifestLimits, createShellSandbox, loadManifest } from "../test/shell.test-utils.mjs";
 
 const M = loadManifest();
@@ -566,10 +566,10 @@ describe("manifest shell scripts & host limits", () => {
       "CREATE TABLE steps (idx INTEGER, step_type INTEGER, status INTEGER, step_payload BLOB); INSERT INTO steps VALUES (1, 14, 3, NULL), (2, 15, 3, NULL), (3, 14, 3, NULL), (4, 15, 3, NULL);",
     );
     const parseRow = (input) => JSON.parse(sb.runCmd(M, "session-log", { input }).stdout.trim().split("\n").slice(1).join("\n"))[0];
-    expect(parseRow(`${sid} 0 0\n`)).toEqual({ max: 4, type: 15, status: 3, payload: null, reached: 1, input: 2 });
-    expect(parseRow(`${sid} 2 2\n`)).toEqual({ max: 4, type: 15, status: 3, payload: null, reached: 1, input: 1 });
-    expect(parseRow(`${sid} 3 3\n`)).toEqual({ max: 4, type: 15, status: 3, payload: null, reached: 1, input: 0 });
-    expect(parseRow(`${sid} 4 4\n`)).toEqual({ max: 4, type: null, status: null, payload: null, reached: 0, input: 0 });
+    expect(parseRow(`${sid} 0 0\n`)).toEqual({ max: 4, type: 15, status: 3, payload: null, reached: 1, input: 2, completed: 1 });
+    expect(parseRow(`${sid} 2 2\n`)).toEqual({ max: 4, type: 15, status: 3, payload: null, reached: 1, input: 1, completed: 1 });
+    expect(parseRow(`${sid} 3 3\n`)).toEqual({ max: 4, type: 15, status: 3, payload: null, reached: 1, input: 0, completed: 1 });
+    expect(parseRow(`${sid} 4 4\n`)).toEqual({ max: 4, type: null, status: null, payload: null, reached: 0, input: 0, completed: 0 });
   }));
 
   it("preserves custom user symlinks in profile while pruning dangling Buzz-managed links", () => withSb((sb) => {
@@ -632,7 +632,7 @@ describe("manifest shell scripts & host limits", () => {
     const now = Date.now();
     for (let i = 1; i <= 5; i++) {
       const f = join(logDir, `acp-${i}.log`), t = new Date(now - (6 - i) * 10_000);
-      writeFileSync(f, i === 5 ? `${"A".repeat(5000)}TAIL-5\n` : `LOG-${i}\n`);
+      writeFileSync(f, i === 5 ? `HEAD-5\n${"A".repeat(20_000)}TAIL-5\n` : i === 4 ? `HEAD-4\n${"B".repeat(5000)}LOG-4\n` : `LOG-${i}\n`);
       utimesSync(f, t, t);
     }
     const oldLog = join(logDir, "acp-old.log"), oldT = new Date(now - 10 * 60_000);
@@ -646,14 +646,20 @@ describe("manifest shell scripts & host limits", () => {
       readFileSync(dfArg, "utf8").trim(),
       res.stdout.startsWith("DF 500\nLOG\n"),
       res.stdout.includes("TAIL-5"),
+      res.stdout.includes("HEAD-5"),
+      res.stdout.includes("HEAD-4"),
       res.stdout.includes("LOG-4"),
       res.stdout.includes("LOG-3"),
       res.stdout.includes("LOG-2"),
       res.stdout.includes("LOG-1"),
       res.stdout.includes("OLD-LOG"),
       res.stdout.includes("EXT-LINK"),
-      Buffer.byteLength(res.stdout, "utf8") < 4400,
-    ]).toEqual([0, convDir, true, true, true, true, true, false, false, false, true]);
+      res.stdout.indexOf("LOG-2") < res.stdout.indexOf("LOG-3"),
+      res.stdout.indexOf("LOG-3") < res.stdout.indexOf("LOG-4"),
+      res.stdout.indexOf("LOG-4") < res.stdout.indexOf("TAIL-5"),
+      Buffer.byteLength(res.stdout, "utf8") > 16_384,
+      Buffer.byteLength(res.stdout, "utf8") < 23_000,
+    ]).toEqual([0, convDir, true, true, false, true, true, true, true, false, false, false, true, true, true, true, true]);
 
     const hSlot = "32323232-3232-4323-8323-323232323232", hDir = join(`${sb.profileDir}-helper`, "disposable", hSlot, "log");
     mkdirSync(hDir, { recursive: true });
@@ -765,7 +771,7 @@ describe("manifest shell scripts & host limits", () => {
     }
     const mod = sb.runCmd(M, "session-log", { input: "mod 0 0\n" });
     expect([mod.status, readFileSync(calls, "utf8").trim().split("\n").length, JSON.parse(mod.stdout.trim().split("\n").slice(1).join("\n"))[0]]).toEqual([
-      0, 1, { max: 1, type: 15, status: 3, payload: null, reached: 1, input: 0 },
+      0, 1, { max: 1, type: 15, status: 3, payload: null, reached: 1, input: 0, completed: 1 },
     ]);
     if (orig !== null) {
       writeFileSync(sqlBin, orig, "utf8");
@@ -776,7 +782,7 @@ describe("manifest shell scripts & host limits", () => {
 
     const leg = sb.runCmd(M, "session-log", { input: "leg 0 0\n" });
     expect([leg.status, JSON.parse(leg.stdout.trim().split("\n").slice(1).join("\n"))[0]]).toEqual([
-      0, { max: 2, type: 17, status: null, payload: "4142", reached: 1, input: 0 },
+      0, { max: 2, type: 17, status: null, payload: "4142", reached: 1, input: 0, completed: null },
     ]);
     const empty = sb.runCmd(M, "session-log", { input: "empty 0 0\n" });
     expect([empty.status, empty.stdout.trim().split("\n")[1]]).toEqual([0, "nosteps"]);
@@ -826,4 +832,162 @@ describe("manifest shell scripts & host limits", () => {
     writeFileSync(hf, cleanHooks);
     expect(sb.runCmd(M, "profile", { input }).status).toBe(0);
   }));
+});
+
+describe("manifest shell scripts: XDG_STATE_HOME, C.UTF-8 & musl release", () => {
+  let xdg;
+  let locale;
+  let release;
+
+  beforeAll(() => {
+    withSb((sb) => {
+      const relEnv = { XDG_STATE_HOME: "relative/state", LANG: "C.UTF-8", LC_CTYPE: "", LC_ALL: "" };
+      const profRel = sb.runCmd(M, "profile", { input: '{"auth":{"type":"gemini-api-key"}}\n', env: relEnv });
+      const profDot = sb.runCmd(M, "profile", { input: '{"auth":{"type":"gemini-api-key"}}\n', env: { ...relEnv, XDG_STATE_HOME: "./dot-state" } });
+      const profEmpty = sb.runCmd(M, "profile", { input: '{"auth":{"type":"gemini-api-key"}}\n', env: { ...relEnv, XDG_STATE_HOME: "" } });
+      const customXdg = join(sb.root, "custom-xdg");
+      const profAbs = sb.runCmd(M, "profile", { input: '{"auth":{"type":"gemini-api-key"}}\n', env: { ...relEnv, XDG_STATE_HOME: customXdg } });
+      const profileRelExists = existsSync(join(sb.root, "relative"));
+      const profileDotExists = existsSync(join(sb.root, "dot-state"));
+
+      const shared = join(sb.profileDir, "antigravity-acp");
+      const sid = "sess-xdg";
+      mkdirSync(join(shared, "conversations"), { recursive: true });
+      mkdirSync(join(shared, "mcp"), { recursive: true });
+      mkdirSync(join(shared, `brain/${sid}/.system_generated/logs`), { recursive: true });
+      sb.createSqliteDb(join(shared, `conversations/${sid}.db`), "CREATE TABLE steps (idx INTEGER, step_type INTEGER, step_format INTEGER, status INTEGER, step_payload BLOB); INSERT INTO steps VALUES (1, 15, 0, 3, NULL);");
+      writeFileSync(join(shared, "mcp/probe"), "ok");
+
+      const sf = sb.runCmd(M, "setup-folder", { input: `children\n${sid}\n`, env: relEnv });
+      const ac = sb.runCmd(M, "agy-check", { input: "mcp\n1000\nprobe\n", env: relEnv });
+      const sl = sb.runCmd(M, "session-log", { input: `${sid} 0 0\n`, env: relEnv });
+      const sfl = sb.runCmd(M, "session-files", { input: `${sid}\n`, env: relEnv });
+      xdg = {
+        profileDir: sb.profileDir,
+        customProfile: join(customXdg, "buzz-antigravity"),
+        shared,
+        profRel,
+        profDot,
+        profEmpty,
+        profAbs,
+        profileRelExists,
+        profileDotExists,
+        sf,
+        ac,
+        sl,
+        sfl,
+        afterRelExists: existsSync(join(sb.root, "relative")),
+      };
+    });
+
+    withSb((sb) => {
+      sb.writeBin("uname", 'case $1 in -s) echo Linux;; -m) echo x86_64;; esac');
+      const baseEnv = { SSL_CERT_FILE: "/dev/null", LANG: "", LC_CTYPE: "", LC_ALL: "", HTTPS_PROXY: "http://proxy.internal:8080", NO_PROXY: "corp.local" };
+      const hasHostCUtf8 = existsSync("/usr/lib/locale/C.UTF-8/LC_CTYPE") || existsSync("/usr/lib/locale/C.utf8/LC_CTYPE");
+      const hostRun = sb.runCmd(M, "profile", { input: '{"auth":{"type":"gemini-api-key"}}\n', env: baseEnv });
+      const fakeLocaleRoot = join(sb.root, "locale");
+      const rewritten = {
+        ...M,
+        host: {
+          ...M.host,
+          commands: M.host.commands.map((c) => c.id !== "profile" ? c : { ...c, args: c.args.map((a) => a.replaceAll("/usr/lib/locale", fakeLocaleRoot)) }),
+        },
+      };
+      const absent = sb.runCmd(rewritten, "profile", { input: '{"auth":{"type":"gemini-api-key"}}\n', env: baseEnv });
+      mkdirSync(join(fakeLocaleRoot, "C.UTF-8"), { recursive: true });
+      writeFileSync(join(fakeLocaleRoot, "C.UTF-8/LC_CTYPE"), "ok");
+      const upper = sb.runCmd(rewritten, "profile", { input: '{"auth":{"type":"gemini-api-key"}}\n', env: baseEnv });
+      rmSync(join(fakeLocaleRoot, "C.UTF-8"), { recursive: true, force: true });
+      mkdirSync(join(fakeLocaleRoot, "C.utf8"), { recursive: true });
+      writeFileSync(join(fakeLocaleRoot, "C.utf8/LC_CTYPE"), "ok");
+      const lower = sb.runCmd(rewritten, "profile", { input: '{"auth":{"type":"gemini-api-key"}}\n', env: baseEnv });
+      const explicit = sb.runCmd(rewritten, "profile", { input: '{"auth":{"type":"gemini-api-key"}}\n', env: { ...baseEnv, LANG: "en_GB.UTF-8" } });
+      locale = { profileDir: sb.profileDir, hasHostCUtf8, hostRun, absent, upper, lower, explicit };
+    });
+
+    withSb((sb) => {
+      const fakeLib = join(sb.root, "lib");
+      const curlHit = join(sb.root, "curl-hit");
+      mkdirSync(fakeLib, { recursive: true });
+      sb.writeBin("curl", `echo "$*" > "${curlHit}"; echo '{"version":"1.6.4"}'`);
+      sb.writeBin("uname", 'case $1 in -s) echo Linux;; -m) echo x86_64;; esac');
+      const rewritten = {
+        ...M,
+        host: {
+          ...M.host,
+          commands: M.host.commands.map((c) => c.id !== "release" ? c : { ...c, args: c.args.map((a) => a.replaceAll("/lib/libc.musl-", `${fakeLib}/libc.musl-`)) }),
+        },
+      };
+      const glibc = sb.runCmd(rewritten, "release");
+      const glibcCurl = readFileSync(curlHit, "utf8");
+      unlinkSync(curlHit);
+      writeFileSync(join(fakeLib, "libc.musl-x86_64.so.1"), "");
+      const muslX64 = sb.runCmd(rewritten, "release");
+      const muslX64CurlHit = existsSync(curlHit);
+      unlinkSync(join(fakeLib, "libc.musl-x86_64.so.1"));
+      writeFileSync(join(fakeLib, "libc.musl-aarch64.so.1"), "");
+      sb.writeBin("uname", 'case $1 in -s) echo Linux;; -m) echo aarch64;; esac');
+      const muslArm = sb.runCmd(rewritten, "release");
+      const muslArmCurlHit = existsSync(curlHit);
+      sb.writeBin("uname", 'case $1 in -s) echo Darwin;; -m) echo arm64;; esac');
+      const darwin = sb.runCmd(rewritten, "release");
+      const darwinCurl = readFileSync(curlHit, "utf8");
+      release = { glibc, glibcCurl, muslX64, muslX64CurlHit, muslArm, muslArmCurlHit, darwin, darwinCurl };
+    });
+  });
+
+  it("ignores relative or empty XDG_STATE_HOME across all five shell commands and honors absolute paths", () => {
+    expect([
+      xdg.profRel.status, xdg.profRel.stdout.split("\n")[0],
+      xdg.profDot.status, xdg.profDot.stdout.split("\n")[0],
+      xdg.profEmpty.status, xdg.profEmpty.stdout.split("\n")[0],
+      xdg.profAbs.status, xdg.profAbs.stdout.split("\n")[0],
+      xdg.profileRelExists,
+      xdg.profileDotExists,
+    ]).toEqual([
+      0, xdg.profileDir,
+      0, xdg.profileDir,
+      0, xdg.profileDir,
+      0, xdg.customProfile,
+      false,
+      false,
+    ]);
+    expect([
+      xdg.sf.status, xdg.sf.stdout.trim(),
+      xdg.ac.status,
+      xdg.sl.status, JSON.parse(xdg.sl.stdout.trim().split("\n").slice(1).join("\n"))[0].max,
+      xdg.sfl.status, xdg.sfl.stdout.split("\n")[0],
+      xdg.afterRelExists,
+    ]).toEqual([
+      0, "shared",
+      0,
+      0, 1,
+      0, `R ${xdg.shared}`,
+      false,
+    ]);
+  });
+
+  it("falls back to C.UTF-8 on Linux in profile when locale vars are unset and C.UTF-8/C.utf8 exists", () => {
+    expect([locale.hostRun.status, locale.hostRun.stdout.split("\n")]).toEqual([
+      0, locale.hasHostCUtf8 ? [locale.profileDir, "", "C.UTF-8"] : [locale.profileDir, ""],
+    ]);
+    expect([
+      locale.absent.status, locale.absent.stdout.split("\n"),
+      locale.upper.status, locale.upper.stdout.split("\n"),
+      locale.lower.status, locale.lower.stdout.split("\n"),
+      locale.explicit.status, locale.explicit.stdout.split("\n"),
+    ]).toEqual([
+      0, [locale.profileDir, ""],
+      0, [locale.profileDir, "", "C.UTF-8"],
+      0, [locale.profileDir, "", "C.UTF-8"],
+      0, [locale.profileDir, ""],
+    ]);
+  });
+
+  it("emits musl sentinel and skips curl on musl Linux in release while fetching glibc manifests normally", () => {
+    expect([release.glibc.status, release.glibc.stdout, release.glibcCurl.includes("/manifests/linux_amd64.json")]).toEqual([0, 'linux_amd64\n{"version":"1.6.4"}\n', true]);
+    expect([release.muslX64.status, release.muslX64.stdout, release.muslX64CurlHit]).toEqual([0, "musl\n", false]);
+    expect([release.muslArm.status, release.muslArm.stdout, release.muslArmCurlHit]).toEqual([0, "musl\n", false]);
+    expect([release.darwin.status, release.darwin.stdout, release.darwinCurl.includes("/manifests/darwin_arm64.json")]).toEqual([0, 'darwin_arm64\n{"version":"1.6.4"}\n', true]);
+  });
 });
